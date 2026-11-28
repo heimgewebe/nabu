@@ -26,7 +26,7 @@ Der Testlauf benötigt weder private Konfiguration noch einen laufenden Home Ass
 
 Die initiale Historie wurde aus dem öffentlichen Quellstand `heimgewebe/heim-pc@78f105973ca8c015f664320442c53b02fe5fc8bf` gefiltert. Sie umfasst ausschließlich ausgewählte NABU-Pfade. Die Migration ändert zunächst weder die produktive Konfiguration noch den aktiven Softwarestand.
 
-Bis zur bestätigten Umstellung bleibt `heim-pc` die produktive Quellautorität. Noch offene Änderungen dort (insbesondere #476 und #468) dürfen bei der Übernahme nicht verloren gehen. Die Host-Integration soll einen unveränderlichen NABU-Commit konsumieren; keine parallele unabhängige Pflege derselben Quellen.
+Bis zur bestätigten Umstellung bleibt `heim-pc` die produktive Quellautorität. Die Heim-PC-PRs #476 und #468 sind integriert; alle 37 extrahierten Fachpfade wurden gegen den öffentlichen Heim-PC-Commit `1fca2b62f3c4c46953c469d9646f3d20d00be350` abgeglichen. Der einzige Unterschied ist eine bereits CI-geprüfte Testportabilitätskorrektur für aiohttp. Die Host-Integration soll einen unveränderlichen NABU-Commit konsumieren; keine parallele unabhängige Pflege derselben Quellen.
 
 Das bestehende `scripts/nabu_deploy.py` ist während der Übergangsphase ein Kompatibilitätswerkzeug für die sechs Custom-Component-Dateien. Es ist kein vollständiger Host-Rollout und ersetzt keine Wiederherstellungs- oder Nutzerprobe. Produktive Freigabe erfordert einen belegten Sprach-/Werkzeugpfad und Restart-/Recovery-Verifikation.
 
