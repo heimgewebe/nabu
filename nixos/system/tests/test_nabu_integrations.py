@@ -20,7 +20,7 @@ except ImportError:
     # Host Python is smaller than HA's container Python.
     sys.modules["aiohttp"] = SimpleNamespace(
         ClientSession=object, ClientError=type("ClientError", (Exception,), {}),
-        ClientTimeout=lambda **values: values,
+        ClientTimeout=lambda **values: SimpleNamespace(**values),
     )
 
 
@@ -816,8 +816,8 @@ class ChatGPTTextTransportChallengeTests(IsolatedAsyncioTestCase):
         self.assertTrue(roundtrip["allow_mutation"])
         self.assertEqual(roundtrip["parameters"]["target_arguments"], bound)
         self.assertEqual(roundtrip["parameters"]["challenge_receipt_sha256"], challenge)
-        self.assertEqual(session.calls[0][1]["timeout"], {"total": 20, "connect": 4})
-        self.assertEqual(session.calls[1][1]["timeout"], {"total": 60, "connect": 4})
+        self.assertEqual((session.calls[0][1]["timeout"].total, session.calls[0][1]["timeout"].connect), (20, 4))
+        self.assertEqual((session.calls[1][1]["timeout"].total, session.calls[1][1]["timeout"].connect), (60, 4))
         invalid = dict(bound, argv=[*bound["argv"][:-1], "https://chatgpt.com/c/fake"])
         denied = DummySession([DummyResponse(200, chunks=[encode(err)])])
         with self.assertRaises(grabowski.GrabowskiUnavailable):
@@ -845,7 +845,7 @@ class ChatGPTTextTransportChallengeTests(IsolatedAsyncioTestCase):
             await grabowski.mcp_call(session, "grabowski_task_start",
                                      grabowski.chatgpt_text_launch_args("Status"))
         self.assertEqual(len(session.calls), 2)
-        self.assertEqual(session.calls[1][1]["timeout"]["total"], 60)
+        self.assertEqual(session.calls[1][1]["timeout"].total, 60)
 
 
 class GrabowskiDispatchTests(IsolatedAsyncioTestCase):
