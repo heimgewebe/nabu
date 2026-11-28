@@ -1,6 +1,7 @@
 name: NABU tests
 on:
   push:
+    branches: [main, migration/initial-extraction]
   pull_request:
 
 permissions:
