@@ -60,6 +60,7 @@ function openTab(tabId, documentURL = url, recovery = false, recoveredText = nul
   const loc = {origin: documentURL.origin, pathname: documentURL.pathname, search: documentURL.search, href: documentURL.href};
   let hydrated = !data.delayedHydration;
   let clicks = 0;
+  let historyReads = 0;
   const visible = {getClientRects() {return hydrated ? [{}] : [];}};
   const send = {
     ...visible,
@@ -70,7 +71,13 @@ function openTab(tabId, documentURL = url, recovery = false, recoveredText = nul
       if (name === "type") return data.formSubmit ? "submit" : "button";
       return null;
     },
-    click() { clicks++; }
+    click() {
+      clicks++;
+      if (data.sameDocumentHistory) {
+        loc.pathname = "/c/existing-chat-12345678";
+        loc.href = "https://chatgpt.com" + loc.pathname;
+      }
+    }
   };
   const form = {querySelectorAll(selector) {
     if (selector === 'button[type="submit"]') return data.formSubmit ? [send] : [];
@@ -97,7 +104,9 @@ function openTab(tabId, documentURL = url, recovery = false, recoveredText = nul
         if (selector === "button") return data.missingSend ? [] : [send];
         if (selector.includes('data-message-author-role="user"')) {
           if (data.directUserTestId && !selector.includes('[data-testid="user-message"]')) return [];
-          if (!(recovery || data.verify || clicks && data.confirm !== false && !data.navigate)) return [];
+          if (recovery || data.sameDocumentHistory && loc.pathname.startsWith("/c/")) historyReads++;
+          if (!(recovery || data.verify || data.sameDocumentHistory && loc.pathname.startsWith("/c/") ||
+                clicks && data.confirm !== false && !data.navigate)) return [];
           const value = recoveredText ?? data.messageText ?? data.composer;
           return [{...visible, ...(data.hiddenWrapper ? {getClientRects() {return [];}} : {}),
             innerText: data.wrapped ? "You said:\n" + value : value,
@@ -120,7 +129,7 @@ function openTab(tabId, documentURL = url, recovery = false, recoveredText = nul
     loc.href = "https://chatgpt.com/";
     setTimeout(() => {hydrated = true;}, 5);
   }
-  return {finished, get clicks() {return clicks;}};
+  return {finished, get clicks() {return clicks;}, get historyReads() {return historyReads;}};
 }
 const tabs = data.lateAttemptProbe ? [] : Array.from({length: data.tabs || 1}, (_, i) => openTab(i + 1));
 Promise.all(tabs.map(tab => tab.finished)).then(async () => {
@@ -144,28 +153,30 @@ Promise.all(tabs.map(tab => tab.finished)).then(async () => {
     const attempt = await ask({type: "nabu-send-status-v1", nonce,
                                stage: "click_attempted"}, "/");
     const after = await ask(query);
-    console.log(JSON.stringify({claim, other, before, premature, attempt, after}));
+    const legacyPositive = await ask({type: "nabu-send-status-v1", nonce, stage: "message_sent"});
+    console.log(JSON.stringify({claim, other, before, premature, attempt, after, legacyPositive}));
     return;
   }
   let recoveryClicks = 0;
+  let recoveryReads = 0;
   if (data.navigate) {
-    if (data.expirePending) {
-      for (const p of Object.values(sessionStored.nabu_pending_proof_v1 || {})) p.at -= 61;
-    }
     if (data.removeAttempt) stored.nabu_send_receipts_v1 = {};
     const first = openTab(data.otherTab ? 99 : 1, new URL("https://chatgpt.com/c/new-chat-12345678"), true, data.wrongRecoveredText ? "different message" : null);
     await first.finished;
     recoveryClicks += first.clicks;
+    recoveryReads += first.historyReads;
     if (data.secondRoute) {
       const second = openTab(1, new URL("https://chatgpt.com/c/other-chat-12345678"), true);
       await second.finished;
       recoveryClicks += second.clicks;
+      recoveryReads += second.historyReads;
     }
   }
   const receipts = Object.values(stored.nabu_send_receipts_v1 || {});
   console.log(JSON.stringify({
     clicks: tabs.reduce((n, tab) => n + tab.clicks, 0) + recoveryClicks,
     recoveryClicks,
+    historyReads: tabs.reduce((n, tab) => n + tab.historyReads, 0) + recoveryReads,
     noPromptInSession: !JSON.stringify(sessionStored).includes(data.composer),
     perTabClicks: tabs.map(tab => tab.clicks),
     marked: Object.keys(stored.nabu_consumed_nonces_v1 || {}).length,
@@ -220,52 +231,44 @@ class NabuChromeSendContentTests(unittest.TestCase):
             for stage in ("click_attempted", "message_sent")
         ])
 
-    def test_message_proof_survives_replaced_document_in_same_tab(self):
+    def test_replaced_document_with_matching_historical_message_stays_unconfirmed(self):
         result = self.send_once(navigate=True)
         self.assertEqual(result["clicks"], 1)
         self.assertEqual(result["recoveryClicks"], 0)
-        self.assertEqual(result["stage"], "message_verified")
+        self.assertEqual(result["historyReads"], 0)
+        self.assertEqual(result["stage"], "send_unconfirmed")
         self.assertTrue(result["noPromptInSession"])
-        self.assertEqual(result["nativeReceipts"][-1]["body"]["stage"], "message_verified")
+        self.assertEqual(result["nativeReceipts"][-1]["body"]["stage"], "send_unconfirmed")
 
-    def test_pending_proof_waits_for_delayed_attempt_after_any_composer_wait(self):
+    def test_same_document_history_navigation_is_not_new_send_proof(self):
+        result = self.send_once(sameDocumentHistory=True, confirm=False)
+        self.assertEqual(result["clicks"], 1)
+        self.assertEqual(result["historyReads"], 0)
+        self.assertEqual(result["stage"], "send_unconfirmed")
+
+    def test_legacy_unsigned_recovery_and_route_positive_are_rejected(self):
         for stage in ("validated", "login_required", "account_unconfirmed",
                       "composer_missing", "composer_mismatch",
-                      "send_button_missing", "send_button_unavailable"):
+                      "send_button_missing", "send_button_unavailable",
+                      "expired", "composer_changed", "claim_denied",
+                      "timeout_composer_missing", "click_attempted", "send_unconfirmed"):
             with self.subTest(stage=stage):
                 result = self.send_once(lateAttemptProbe=True, priorStage=stage)
                 self.assertTrue(result["claim"]["granted"])
-                self.assertEqual(result["before"], {"available": False, "pending": True})
-                self.assertEqual(result["other"], {"available": False})
-                self.assertFalse(result["premature"]["recorded"])
-                self.assertTrue(result["attempt"]["recorded"])
-                self.assertTrue(result["after"]["available"])
-                self.assertEqual(result["after"]["digest"], "12" * 32)
+                for key in ("before", "other", "premature", "after", "legacyPositive"):
+                    self.assertFalse(result[key].get("recorded", False), key)
+                    self.assertFalse(result[key].get("available", False), key)
+                    self.assertNotIn("digest", result[key])
 
-    def test_pending_proof_does_not_wait_after_terminal_preclick_outcome(self):
-        for stage in ("expired", "composer_changed", "claim_denied",
-                      "timeout_composer_missing"):
-            with self.subTest(stage=stage):
-                result = self.send_once(lateAttemptProbe=True, priorStage=stage)
-                self.assertFalse(result["before"]["available"])
-                self.assertFalse(result["before"]["pending"])
-                self.assertNotIn("digest", result["before"])
-                self.assertFalse(result["premature"]["recorded"])
-
-    def test_document_recovery_rejects_other_tab_stale_or_unattempted_claim(self):
-        for fixture in ({"otherTab": True}, {"expirePending": True},
-                        {"removeAttempt": True}, {"sessionFailure": True}):
+    def test_unsigned_document_recovery_never_reads_history_or_clicks(self):
+        for fixture in ({"otherTab": True}, {"removeAttempt": True},
+                        {"wrongRecoveredText": True, "secondRoute": True}):
             with self.subTest(fixture=fixture):
                 result = self.send_once(navigate=True, **fixture)
                 self.assertEqual(result["clicks"], 1)
                 self.assertEqual(result["recoveryClicks"], 0)
+                self.assertEqual(result["historyReads"], 0)
                 self.assertNotIn(result["stage"], ("message_sent", "message_verified"))
-
-    def test_document_recovery_never_follows_second_conversation(self):
-        result = self.send_once(navigate=True, wrongRecoveredText=True, secondRoute=True)
-        self.assertEqual(result["clicks"], 1)
-        self.assertEqual(result["stage"], "verification_text_mismatch")
-        self.assertEqual(result["recoveryClicks"], 0)
 
     def test_semantic_wrapper_without_rectangle_has_visible_text_child(self):
         result = self.send_once(hiddenWrapper=True, wrapped=True)
