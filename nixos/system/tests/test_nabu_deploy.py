@@ -41,6 +41,58 @@ class DeployTests(unittest.TestCase):
                            restart_service=lambda: self.events.append("restart"),
                            verify_health=health or (lambda: self.events.append("health")))
 
+    def pinned_fixture(self):
+        store = Path(self.tmp.name) / "store"
+        store.mkdir()
+        source = store / ("a" * 32 + "-source")
+        component = source / "nixos/system/nabu"
+        component.mkdir(parents=True)
+        for name, value in self.release.items():
+            (component / name).write_bytes(value)
+        descriptor = store / ("b" * 32 + "-nabu-release.json")
+        descriptor.write_text(json.dumps({"revision": COMMIT, "source": str(source)}))
+        return store, source, descriptor
+
+    def test_pinned_release_without_git_checkout(self):
+        store, source, descriptor = self.pinned_fixture()
+        commit, release = nabu.load_pinned_release(descriptor, store_root=store)
+        self.assertEqual(commit, COMMIT)
+        self.assertEqual(release, self.release)
+
+    def test_pinned_release_rejects_nonstore_source(self):
+        store, source, descriptor = self.pinned_fixture()
+        descriptor.write_text(json.dumps({"revision": COMMIT, "source": str(self.target)}))
+        with self.assertRaisesRegex(ValueError, "exact Nix store"):
+            nabu.load_pinned_release(descriptor, store_root=store)
+
+    def test_pinned_release_rejects_invalid_revision(self):
+        store, source, descriptor = self.pinned_fixture()
+        descriptor.write_text(json.dumps({"revision": "main", "source": str(source)}))
+        with self.assertRaisesRegex(ValueError, "exact Git revision"):
+            nabu.load_pinned_release(descriptor, store_root=store)
+
+    def test_pinned_release_rejects_symlink_component(self):
+        store, source, descriptor = self.pinned_fixture()
+        component = source / "nixos/system/nabu"
+        for path in component.iterdir():
+            path.unlink()
+        component.rmdir()
+        component.symlink_to(self.target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "source directory"):
+            nabu.load_pinned_release(descriptor, store_root=store)
+
+    def test_pinned_release_rejects_missing_component_file(self):
+        store, source, descriptor = self.pinned_fixture()
+        (source / "nixos/system/nabu/radio.py").unlink()
+        with self.assertRaisesRegex(ValueError, "missing or empty release"):
+            nabu.load_pinned_release(descriptor, store_root=store)
+
+    def test_pinned_release_does_not_accept_revision_override(self):
+        with self.assertRaises(SystemExit) as caught:
+            nabu.main(["--check", "--pinned-release", "/nix/store/fake",
+                       "--revision", COMMIT])
+        self.assertEqual(caught.exception.code, 2)
+
     def test_import_smoke_requires_weather_tool(self):
         from unittest import mock
         from types import SimpleNamespace

@@ -4,6 +4,7 @@
 // clicking, and keep bounded content-free diagnostic receipts for signed requests.
 const CLAIMS = "nabu_consumed_nonces_v1";
 const RECEIPTS = "nabu_send_receipts_v1";
+const conversationPath = path => /^\/c\/[a-zA-Z0-9-]{8,100}\/?$/.test(path);
 const STAGES = new Set([
   "validated", "login_required", "account_unconfirmed", "composer_missing",
   "composer_mismatch", "send_button_missing", "send_button_unavailable", "already_present",
@@ -74,17 +75,33 @@ async function record(nonce, stage) {
 
 let queue = Promise.resolve();
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (!["nabu-signed-send-claim-v1", "nabu-send-status-v1"].includes(message?.type) ||
-      !validNonce(message.nonce)) return false;
+  const type = message?.type;
+  // A tab or a matching historical message cannot prove a new send.
+  // Legacy unsigned continuation requests deliberately have no authority.
+  if (!["nabu-signed-send-claim-v1", "nabu-send-status-v1"].includes(type))
+    return false;
+  if (!validNonce(message.nonce)) return false;
+  let url;
   try {
-    if (new URL(sender.url || "").origin !== "https://chatgpt.com" ||
-        sender.frameId !== 0) return false;
+    url = new URL(sender.url || "");
+    if (url.origin !== "https://chatgpt.com" || sender.frameId !== 0) return false;
   } catch { return false; }
-  const work = () => message.type === "nabu-signed-send-claim-v1"
-    ? claim(message.nonce) : record(message.nonce, message.stage);
+  const work = async () => {
+    if (type === "nabu-signed-send-claim-v1") {
+      if (url.pathname !== "/") return {granted: false};
+      return claim(message.nonce);
+    }
+    // Even an older content script must not turn a subsequent history route
+    // into an immediate send receipt. Explicit signed verification is separate.
+    if (message.stage === "message_sent" && url.pathname !== "/")
+      return {recorded: false};
+    if (message.stage === "message_verified" && !conversationPath(url.pathname))
+      return {recorded: false};
+    return record(message.nonce, message.stage);
+  };
   const result = queue.then(work, work);
   queue = result.then(() => undefined, () => undefined);
-  result.then(reply, () => reply({granted: false, recorded: false}));
+  result.then(reply, () => reply({granted: false, recorded: false, available: false}));
   return true;
 });
 
