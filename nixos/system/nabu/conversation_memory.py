@@ -155,6 +155,28 @@ class ConversationMemory:
                     row["processed_locally"] = bool(row["processed_locally"])
             return result
 
+    def briefing_rows(self, *, owner: str, start: datetime, end: datetime,
+                      limit: int = 100) -> tuple[int, list[dict]]:
+        """Exact scoped count and latest bounded excerpts from one read snapshot."""
+        owner = _identifier(owner)
+        start, end = _utc(start), _utc(end)
+        if start >= end or type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
+            raise ValueError("invalid time window or result limit")
+        with self._connection() as db:
+            db.execute("BEGIN")
+            scope = (owner, start, end)
+            total = db.execute(
+                "SELECT count(*) FROM turns WHERE owner=? AND occurred_at>=? AND occurred_at<?",
+                scope,
+            ).fetchone()[0]
+            rows = db.execute(
+                "SELECT turn_id,conversation_id,occurred_at,input_text,response_text,status,"
+                "speaker_ref,speaker_source FROM turns WHERE owner=? AND occurred_at>=? AND occurred_at<? "
+                "ORDER BY occurred_at DESC,turn_id DESC LIMIT ?",
+                (*scope, limit),
+            ).fetchall()
+            return total, [dict(row) for row in reversed(rows)]
+
     def assign_speaker(self, *, owner: str, turn_id: str,
                        speaker_ref: str | None, source: str) -> bool:
         """Metadata only. Caller owns consent, profile verification and access control."""

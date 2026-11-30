@@ -71,11 +71,52 @@ werden nicht automatisch an ChatGPT oder andere externe Anbieter weitergegeben.
   Speicher, keine Aussage über externe Backups.
 
 Aufruf mit einem authentifizierten HA-Client und angeforderter Service-Antwort.
-Kein Benutzer-ID-Parameter und kein Abruf für fremde Konten. Der Dienst
-liefert die Gesprächsgrundlage für Briefings; eine semantische, sprachlich
-ausgegebene Zusammenfassung direkt durch NABU ist noch nicht integriert.
-Auch akustische Sprechertrennung, Modellinferenz und freiwilliges Enrollment
-sind noch nicht implementiert.
+Kein Benutzer-ID-Parameter und kein Abruf für fremde Konten. ## Private Gesprächsbriefings
+
+Der zusätzliche Dienst `nabu_web.conversation_briefing` akzeptiert
+`days` (1 bis 31, Standard 2: heute und gestern nach HA-Zeitzone) oder
+`start` und `end` wie beim Historienabruf. Er liefert `speech`, `mode`,
+Zeitfenster, genaue Zahl gespeicherter und Zahl ausgewerteter Beiträge,
+`truncated` und `capture_active`. Ein konsistenter DB-Snapshot begrenzt
+die Auswahl auf die neuesten 100 Beiträge, die Modellgrundlage auf
+12.000 UTF-8-Bytes und die Antwort auf 2400 Zeichen. Kürzungen werden
+ausgewiesen. Ohne Modell ist die Ausgabe eine extraktive Übersicht mit
+den letzten Fragen und Antworten, keine semantische Zusammenfassung.
+
+Optional in der privaten `memory`-Konfiguration:
+
+```yaml
+briefing_model:
+  name: "nabu-qwen38-q3-text-renderer35:20261124"
+  digest: "b6568abff17dd9045931cc29ca50fce45ab372ab55656961b0bd328b6068ba72"
+native_briefings: true
+```
+
+Der Modell-Digest wurde am 30.11.2026 über die tatsächlich laufende
+lokale Ollama-Instanz gelesen; bei Modellwechsel neu binden. Ausschließlich
+Loopback, lokal inventarisiertes GGUF-Modell, keine Redirects, kein
+Umgebungsproxy und keine Werkzeuge. Die lokale Modellserver-Installation
+muss vertrauenswürdig sein. Eine KI-Zusammenfassung ist keine unabhängige
+Verifikation der im Dialog enthaltenen Behauptungen. Bei Fehler, belegtem
+Modellpfad oder nicht passender Modellidentität erfolgt extraktiver Rückfall.
+Die Zusammenfassung wird nicht zusätzlich in dieser Datenbank gespeichert.
+
+Für Sprachabruf ist zusätzlich die separate Grammatikdatei
+`assist_profile/private_briefing_commands.yaml` unter den privaten HA
+Custom Sentences zu installieren. Nur ein angemeldetes freigegebenes Konto
+im nativen HA-Konversationsagenten kann die Inhalte abrufen. Eine separate
+lokale Assist-Sitzung verwenden, deren Agent nicht nachträglich auf ein
+externes LLM umgestellt wird. Die normale Qwen-Pipeline, LLM-Toolaufrufe und
+physische Satelliten erhalten keine privaten Briefings über diesen Intent.
+Beispiel: „Briefe mich über die letzten beiden Tage“. Der Adapter erfasst
+diese expliziten Briefing-Befehle nicht erneut. HA-eigene Chat-/Debugdaten
+sind unabhängig von der NABU-Datenbank und können Zusammenfassungen halten.
+
+Akustische Sprechertrennung, Stimmprofile und freiwilliges Enrollment
+sind weiterhin offen. Physische Satelliten können ohne Benutzer-ID laufen;
+ihr Inhalt wird nicht einem persönlichen Konto zugeschrieben.
+Eine ausdrücklich freigegebene gemeinsame Gerätespeicherung mit separater
+Zugriffskontrolle ist ein eigener, noch nicht implementierter Schritt.
 
 ## Abnahme vor Produktion
 

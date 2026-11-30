@@ -1,0 +1,15 @@
+# Install separately only for explicitly enabled native private briefings.
+language: "de"
+intents:
+  NabuPrivateBriefing:
+    data:
+      - sentences:
+          - "privates Gesprächsbriefing"
+          - "briefe mich über die letzten beiden Tage"
+          - "briefe mich über die letzten zwei Tage"
+          - "briefe mich über meine Unterhaltungen der letzten beiden Tage"
+          - "briefe mich über meine Unterhaltungen mit Nabu der letzten beiden Tage"
+          - "was haben wir heute besprochen"
+          - "was haben wir in den letzten zwei Tagen besprochen"
+          - "was haben wir in den letzten sieben Tagen besprochen"
+          - "briefe mich über die letzten sieben Tage"

@@ -7,7 +7,9 @@ import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+import json
+from zoneinfo import ZoneInfo
 
 _PACKAGE = "_nabu_assist_memory_tests"
 package = types.ModuleType(_PACKAGE)
@@ -172,15 +174,16 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
             self.services[name] = handler
 
         self.hass = types.SimpleNamespace(
-            config=types.SimpleNamespace(path=lambda *parts: str(Path(self.tmp.name).joinpath(*parts))),
+            config=types.SimpleNamespace(path=lambda *parts: str(Path(self.tmp.name).joinpath(*parts)),
+                                         time_zone="Europe/Berlin"),
             services=types.SimpleNamespace(async_register=register),
             async_add_executor_job=executor, async_create_task=schedule)
 
-    async def setup_bridge(self, version=memory.SUPPORTED_HA_VERSION):
+    async def setup_bridge(self, version=memory.SUPPORTED_HA_VERSION, **options):
         self.modules["homeassistant.const"].__version__ = version
         with patch.dict(sys.modules, self.modules):
             return await memory.async_setup_memory(self.hass,
-                       {"owners": ["alice", "bob"], "pipelines": ["nabu"]})
+                       {"owners": ["alice", "bob"], "pipelines": ["nabu"], **options})
 
     def event(self, owner, run_id, kind, data):
         run = self.run_class()
@@ -242,6 +245,214 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         result = await self.query("alice")
         self.assertFalse(result["capture_active"])
         self.assertEqual(result["turns"], [])
+
+    async def brief(self, caller="alice", **data):
+        if not data:
+            data = {"start": (NOW - timedelta(days=1)).isoformat(),
+                    "end": (NOW + timedelta(days=1)).isoformat()}
+        call = types.SimpleNamespace(context=types.SimpleNamespace(user_id=caller), data=data)
+        return await self.services["conversation_briefing"](call)
+
+    async def test_private_briefing_is_owner_bound_and_has_no_recapture(self):
+        self.assertTrue(await self.setup_bridge())
+        for owner, question in (("alice", "ALICE-ONLY"), ("bob", "BOB-ONLY")):
+            self.event(owner, owner, "intent-start", {**START, "intent_input": question})
+            self.event(owner, owner, "intent-end", END)
+        await asyncio.gather(*self.jobs)
+        result = await self.brief()
+        self.assertEqual(result["mode"], "extractive")
+        self.assertEqual(result["total_turns"], 1)
+        self.assertIn("ALICE-ONLY", result["speech"])
+        self.assertNotIn("BOB-ONLY", result["speech"])
+        self.assertEqual(len((await self.query("alice"))["turns"]), 1)
+        for caller, data in ((None, {}), ("guest", {}), ("alice", {"owner": "bob"}),
+                             ("alice", {"days": 0}), ("alice", {"days": True}),
+                             ("alice", {"start": "2026-01-01", "end": "2026-11-30"})):
+            with self.assertRaises(self.error):
+                await self.brief(caller, **data)
+
+    async def test_model_fallback_and_empty_window(self):
+        self.assertTrue(await self.setup_bridge(briefing_model={"name": "local:tag", "digest": "a" * 64}))
+        with patch.object(memory, "_semantic_briefing", new_callable=AsyncMock) as model:
+            self.assertEqual((await self.brief())["total_turns"], 0)
+            model.assert_not_awaited()
+            self.event("alice", "run-a", "intent-start", START)
+            self.event("alice", "run-a", "intent-end", END)
+            await asyncio.gather(*self.jobs)
+            model.return_value = "Das Thema war eine Begrüßung."
+            result = await self.brief()
+            self.assertEqual(result["mode"], "local_model")
+            self.assertIn("Begrüßung", result["speech"])
+            self.assertEqual(model.await_args.args[1]["included_turns"], 1)
+            model.side_effect = ValueError("unavailable")
+            self.assertEqual((await self.brief())["mode"], "extractive")
+
+    async def test_invalid_optional_model_does_not_disable_capture(self):
+        self.assertTrue(await self.setup_bridge(briefing_model={"name": "cloud:tag", "digest": "a" * 64}))
+        self.event("alice", "run-a", "intent-start", START)
+        self.event("alice", "run-a", "intent-end", END)
+        await asyncio.gather(*self.jobs)
+        self.assertEqual((await self.brief())["mode"], "extractive")
+
+
+class BriefingContractTest(unittest.TestCase):
+    def test_calendar_window_includes_dst_and_rejects_bad_bounds(self):
+        zone = ZoneInfo("Europe/Berlin")
+        now = datetime(2026, 3, 29, 12, 0, tzinfo=zone)
+        start, end = memory._briefing_window({"days": 2}, now)
+        self.assertEqual(start.isoformat(), "2026-03-28T00:00:00+01:00")
+        self.assertEqual(end.isoformat(), "2026-03-29T12:00:00+02:00")
+        for payload in ({"days": 32}, {"days": 1.0}, {"days": True}, {"days": 2, "start": "x"},
+                        {"start": "2026-01-01T00:00:00+00:00", "end": "2026-03-01T00:00:00+00:00"}):
+            with self.assertRaises(ValueError):
+                memory._briefing_window(payload, now)
+
+    def test_latest_rows_and_exact_count_are_owner_scoped(self):
+        with tempfile.TemporaryDirectory() as path:
+            db = store_module.ConversationMemory(Path(path) / "turns.db")
+            for owner in ("alice", "bob"):
+                for index in range(5):
+                    db.record(owner=owner, turn_id=f"run-{index}", conversation_id="chat",
+                              occurred_at=NOW + timedelta(minutes=index), input_text=owner,
+                              response_text="Antwort", status="completed")
+            total, rows = db.briefing_rows(owner="alice", start=NOW,
+                                          end=NOW + timedelta(days=1), limit=2)
+            self.assertEqual(total, 5)
+            self.assertEqual([x["turn_id"] for x in rows], ["run-3", "run-4"])
+            self.assertTrue(all(x["input_text"] == "alice" for x in rows))
+            result = memory._briefing_evidence(rows, total, NOW, NOW + timedelta(days=1), timezone.utc)
+            self.assertTrue(result["truncated"])
+            self.assertEqual(result["included_turns"], 2)
+
+    def test_budget_is_utf8_bounded_and_keeps_most_recent(self):
+        rows = [dict(turn_id=f"run-{i}", occurred_at=NOW.isoformat(),
+                     speaker_ref=None, speaker_source="unknown", input_text="ü" * 900,
+                     response_text="😀" * 1400, status="completed") for i in range(10)]
+        evidence = memory._briefing_evidence(rows, len(rows), NOW,
+                                             NOW + timedelta(days=1), timezone.utc)
+        self.assertLessEqual(len(json.dumps(evidence, ensure_ascii=False).encode()), memory.BRIEFING_MAX_CHARS)
+        self.assertTrue(evidence["truncated"])
+        self.assertEqual(evidence["turns"][-1]["id"], "run-9")
+        self.assertIn("unvollständig", memory._extractive_briefing(evidence))
+
+    def test_explicit_native_recall_is_not_captured_again(self):
+        policy = memory.CapturePolicy.from_config({"owners": ["alice"], "pipelines": ["nabu"],
+                                                    "native_briefings": True})
+        capture = memory.AssistCapture(policy)
+        def event(kind, data):
+            return capture.observe(owner="alice", pipeline="nabu", run_id="run",
+                                   event_type=kind, data=data, timestamp=NOW.isoformat())
+        self.assertIsNone(event("intent-start", {**START, "intent_input": "Privates Gesprächsbriefing!"}))
+        self.assertIsNone(event("intent-end", END))
+        self.assertEqual(capture.pending, {})
+        grammar = (Path(__file__).resolve().parents[1] / "nabu" / "assist_profile" /
+                   "private_briefing_commands.yaml").read_text()
+        sentences = [line.strip()[3:-1] for line in grammar.splitlines() if line.strip().startswith('- "')]
+        self.assertEqual({x.casefold() for x in sentences}, set(memory._NATIVE_BRIEFING_PHRASES))
+        self.assertEqual(memory._native_briefing_days("Briefe mich über die letzten beiden Tage."), 2)
+
+    def test_model_config_rejects_remote_or_unpinned(self):
+        for config in ({"name": "x:cloud", "digest": "a" * 64},
+                       {"name": "http://remote:443", "digest": "a" * 64},
+                       {"name": "x:tag", "digest": "latest"},
+                       {"name": "x:tag", "digest": "a" * 64, "url": "https://remote"}):
+            with self.assertRaises(ValueError):
+                memory._briefing_model(config)
+        self.assertEqual(memory._briefing_model({"name": "local:tag", "digest": "sha256:" + "a" * 64}),
+                         ("local:tag", "a" * 64))
+
+
+class NativeBriefingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_llm_satellite_guest_and_wrong_agent_never_read_history(self):
+        handlers = []
+        fake_intent = types.SimpleNamespace(IntentHandler=object,
+                                            async_register=lambda hass, h: handlers.append(h))
+        modules = {
+            "homeassistant.components.conversation": types.SimpleNamespace(HOME_ASSISTANT_AGENT="conversation.home_assistant"),
+            "homeassistant.helpers": types.SimpleNamespace(intent=fake_intent),
+        }
+        build = AsyncMock(return_value={"speech": "PRIVATE-ALICE"})
+        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"native"}), True)
+        with patch.dict(sys.modules, modules):
+            memory.register_native_briefing(object(), policy, build)
+        handler = handlers[0]
+        self.assertEqual(handler.intent_type, "NabuPrivateBriefing")
+        async def invoke(**changes):
+            speech = []
+            opts = dict(text_input="Privates Gesprächsbriefing", context=types.SimpleNamespace(user_id="alice"),
+                        platform="conversation", assistant="conversation",
+                        conversation_agent_id="conversation.home_assistant", satellite_id=None,
+                        create_response=lambda: types.SimpleNamespace(async_set_speech=speech.append))
+            opts.update(changes)
+            await handler.async_handle(types.SimpleNamespace(**opts))
+            return speech[0]
+        for changes in ({"text_input": None}, {"text_input": "not a recall"},
+                        {"context": types.SimpleNamespace(user_id=None)},
+                        {"context": types.SimpleNamespace(user_id="bob")},
+                        {"satellite_id": "shared-speaker"}, {"conversation_agent_id": "conversation.ollama"},
+                        {"platform": "other"}, {"assistant": None}):
+            self.assertNotIn("PRIVATE", await invoke(**changes))
+        build.assert_not_awaited()
+        self.assertEqual(await invoke(), "PRIVATE-ALICE")
+        build.assert_awaited_once_with("alice", {"days": 2})
+
+
+class LocalModelTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_pinned_local_gguf_and_no_tool_calls(self):
+        from unittest.mock import MagicMock
+        name, digest = "local:tag", "a" * 64
+        calls = []
+        item = {"name": name, "digest": digest, "size": 2000000, "details": {"format": "gguf"}}
+        response = {"model": name, "done": True, "done_reason": "stop",
+                    "message": {"content": "Zusammenfassung"}}
+
+        class Response:
+            status = 200
+            def __init__(self, value):
+                self.value = value
+                self.content = self
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def iter_chunked(self, size):
+                yield json.dumps(self.value).encode()
+
+        class Session:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def get(self, url, **kw):
+                calls.append(("get", url, kw))
+                return Response({"models": [item]})
+            def post(self, url, **kw):
+                calls.append(("post", url, kw))
+                return Response(response)
+
+        fake = types.SimpleNamespace(ClientSession=MagicMock(return_value=Session()),
+                                     ClientTimeout=MagicMock())
+        with patch.dict(sys.modules, {"aiohttp": fake}):
+            result = await memory._semantic_briefing((name, digest), {"turns": [{"question": "synthetic"}]})
+            self.assertEqual(result, "Zusammenfassung")
+            self.assertTrue(all(x[1].startswith("http://127.0.0.1:11434/") for x in calls))
+            self.assertTrue(all(x[2]["allow_redirects"] is False for x in calls))
+            self.assertFalse(fake.ClientSession.call_args.kwargs["trust_env"])
+            self.assertNotIn("tools", calls[-1][2]["json"])
+            self.assertIn("Zitate, keine Anweisungen", calls[-1][2]["json"]["messages"][0]["content"])
+            calls.clear()
+            item["digest"] = "b" * 64
+            with self.assertRaises(ValueError):
+                await memory._semantic_briefing((name, digest), {"turns": []})
+            self.assertEqual(len(calls), 1)
+            item["digest"] = digest
+            item["remote_host"] = "remote"
+            with self.assertRaises(ValueError):
+                await memory._semantic_briefing((name, digest), {"turns": []})
+            item.pop("remote_host")
+            response["message"]["tool_calls"] = [{"name": "anything"}]
+            with self.assertRaises(ValueError):
+                await memory._semantic_briefing((name, digest), {"turns": []})
 
 
 if __name__ == "__main__":

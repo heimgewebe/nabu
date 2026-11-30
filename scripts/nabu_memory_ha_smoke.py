@@ -17,11 +17,14 @@ from types import ModuleType, SimpleNamespace
 
 from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
 from homeassistant.components.assist_pipeline.run import KEY_ASSIST_PIPELINE, PipelineRun
-from homeassistant.components.conversation import ConversationResult
+from homeassistant.components.conversation import ConversationResult, HOME_ASSISTANT_AGENT
 from homeassistant.const import __version__
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.intent import IntentResponse
+from homeassistant.helpers import intent
+import hassil
+import yaml
 
 PACKAGE = "_nabu_memory_smoke"
 package = ModuleType(PACKAGE)
@@ -51,14 +54,15 @@ async def main():
             services[name] = handler
 
         hass = SimpleNamespace(
-            config=SimpleNamespace(path=lambda *parts: str(root.joinpath(*parts))),
+            config=SimpleNamespace(path=lambda *parts: str(root.joinpath(*parts)), time_zone="Europe/Berlin"),
             services=SimpleNamespace(async_register=register),
             data={KEY_ASSIST_PIPELINE: SimpleNamespace(pipeline_debug={"test-pipeline": debug})},
             async_add_executor_job=executor, async_create_task=schedule,
         )
         original = PipelineRun.process_event
         assert await memory.async_setup_memory(hass, {
-            "owners": ["synthetic-a", "synthetic-b"], "pipelines": ["test-pipeline"]
+            "owners": ["synthetic-a", "synthetic-b"], "pipelines": ["test-pipeline"],
+            "native_briefings": True
         })
         try:
             now = datetime.now(timezone.utc)
@@ -73,7 +77,7 @@ async def main():
                 run.pipeline = SimpleNamespace(id="test-pipeline")
                 run.event_callback = callbacks.append
                 run.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
-                    "conversation_id": conversation_id, "intent_input": "Synthetic question"
+                    "conversation_id": conversation_id, "intent_input": f"Synthetic question {index}"
                 }))
                 response = IntentResponse(language="de")
                 response.async_set_speech("Synthetische Antwort")
@@ -106,7 +110,35 @@ async def main():
                     pass
                 else:
                     raise AssertionError("untrusted history access accepted")
-            print(f"PASS HA {__version__}: actual PipelineRun events, response serialization, two owner scopes, guest rejection")
+            async def brief(owner, data):
+                return await services["conversation_briefing"](
+                    SimpleNamespace(context=Context(user_id=owner), data=data))
+
+            brief_a = await brief("synthetic-a", {"days": 2})
+            assert brief_a["total_turns"] == 1
+            assert "Synthetic question 0" in brief_a["speech"]
+            assert "Synthetic question 1" not in brief_a["speech"]
+
+            grammar = Path(package.__path__[0]) / "assist_profile/private_briefing_commands.yaml"
+            intents = hassil.Intents.from_dict(yaml.safe_load(grammar.read_text()))
+            phrase = "Briefe mich über die letzten beiden Tage"
+            recognized = hassil.recognize(phrase, intents)
+            assert recognized is not None and recognized.intent.name == "NabuPrivateBriefing"
+            handler = next(h for h in intent.async_get(hass) if h.intent_type == "NabuPrivateBriefing")
+
+            async def native(owner, *, text=phrase, agent=HOME_ASSISTANT_AGENT, satellite=None):
+                obj = intent.Intent(hass, "conversation", "NabuPrivateBriefing", {}, text,
+                                    Context(user_id=owner), "de", assistant="conversation",
+                                    conversation_agent_id=agent, satellite_id=satellite)
+                answer = await handler.async_handle(obj)
+                return answer.speech["plain"]["speech"]
+
+            assert "Synthetic question 0" in await native("synthetic-a")
+            assert "Synthetic question" not in await native("synthetic-a", text=None)
+            assert "Synthetic question" not in await native("synthetic-a", agent="conversation.ollama")
+            assert "Synthetic question" not in await native("synthetic-a", satellite="assist_satellite.shared")
+            assert "Synthetic question" not in await native(None)
+            print(f"PASS HA {__version__}: actual PipelineRun events, response serialization, two owner scopes, guest rejection, native private briefing and grammar")
         finally:
             PipelineRun.process_event = original
 
