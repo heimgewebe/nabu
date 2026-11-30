@@ -71,13 +71,15 @@ werden nicht automatisch an ChatGPT oder andere externe Anbieter weitergegeben.
   Speicher, keine Aussage über externe Backups.
 
 Aufruf mit einem authentifizierten HA-Client und angeforderter Service-Antwort.
-Kein Benutzer-ID-Parameter und kein Abruf für fremde Konten. ## Private Gesprächsbriefings
+Kein Benutzer-ID-Parameter und kein Abruf für fremde Konten.
+
+## Private Gesprächsbriefings
 
 Der zusätzliche Dienst `nabu_web.conversation_briefing` akzeptiert
 `days` (1 bis 31, Standard 2: heute und gestern nach HA-Zeitzone) oder
 `start` und `end` wie beim Historienabruf. Er liefert `speech`, `mode`,
 Zeitfenster, genaue Zahl gespeicherter und Zahl ausgewerteter Beiträge,
-`truncated` und `capture_active`. Ein konsistenter DB-Snapshot begrenzt
+`truncated`, `capture_active` und `private_recall_active`. Ein konsistenter DB-Snapshot begrenzt
 die Auswahl auf die neuesten 100 Beiträge, die Modellgrundlage auf
 12.000 UTF-8-Bytes und die Antwort auf 2400 Zeichen. Kürzungen werden
 ausgewiesen. Ohne Modell ist die Ausgabe eine extraktive Übersicht mit
@@ -90,6 +92,8 @@ briefing_model:
   name: "nabu-qwen38-q3-text-renderer35:20261124"
   digest: "b6568abff17dd9045931cc29ca50fce45ab372ab55656961b0bd328b6068ba72"
 native_briefings: true
+briefing_tts_engines:
+  - "<verifizierte-lokale-Piper-Entity-ID>"
 ```
 
 Der Modell-Digest wurde am 30.11.2026 über die tatsächlich laufende
@@ -101,16 +105,25 @@ Verifikation der im Dialog enthaltenen Behauptungen. Bei Fehler, belegtem
 Modellpfad oder nicht passender Modellidentität erfolgt extraktiver Rückfall.
 Die Zusammenfassung wird nicht zusätzlich in dieser Datenbank gespeichert.
 
-Für Sprachabruf ist zusätzlich die separate Grammatikdatei
-`assist_profile/private_briefing_commands.yaml` unter den privaten HA
-Custom Sentences zu installieren. Nur ein angemeldetes freigegebenes Konto
-im nativen HA-Konversationsagenten kann die Inhalte abrufen. Eine separate
-lokale Assist-Sitzung verwenden, deren Agent nicht nachträglich auf ein
-externes LLM umgestellt wird. Die normale Qwen-Pipeline, LLM-Toolaufrufe und
-physische Satelliten erhalten keine privaten Briefings über diesen Intent.
-Beispiel: „Briefe mich über die letzten beiden Tage“. Der Adapter erfasst
-diese expliziten Briefing-Befehle nicht erneut. HA-eigene Chat-/Debugdaten
-sind unabhängig von der NABU-Datenbank und können Zusammenfassungen halten.
+Für den Sprachabruf werden ausdrückliche Briefing-Phrasen (z. B.
+„Briefe mich über die letzten beiden Tage“) direkt im versiongebundenen
+Assist-Processor vor Betreten des allgemeinen ChatLogs erkannt. Es wird
+kein IntentTool registriert; keine zusätzliche Grammatik oder Pipeline
+ist nötig. Die private Antwort bleibt außerhalb des Agenten-ChatLogs,
+auch wenn derselbe Client anschließend einen anderen Konversationsagenten
+nutzt. Nur freigegebene Konten und Pipelines mit passender HA-ChatSession
+und ohne Satellitenkontext erhalten Inhalte. Textabruf ist über den
+INTENT-Endpunkt zulässig. Sprachausgabe erfordert eine ausdrücklich
+freigegebene, zuvor lokal verifizierte TTS-Engine; ohne Freigabe gibt es
+keine privaten Inhalte im Sprachpfad. Die Engine-Freigabe setzt eine
+vertrauenswürdige lokale Provider-Konfiguration voraus. Die private Antwort
+wird weder als gewöhnlicher Agentenbeitrag noch erneut im NABU-Speicher
+erfasst. HA-eigene Pipeline-Debugdaten, Ereignisse und TTS-Caches können
+die Ausgabe halten; HA-Administratoren, lokale Dienstprozesse und
+die zugehörigen Aufbewahrungsregeln sind Teil der Vertrauensgrenze.
+Eine alte Custom-Sentences-Datei für NabuPrivateBriefing darf nicht
+installiert bleiben. Bei inkompatibler HA-Version bleibt nur der
+authentifizierte Dienstabruf; kein versionsblinder Rückfall auf einen Intent.
 
 Akustische Sprechertrennung, Stimmprofile und freiwilliges Enrollment
 sind weiterhin offen. Physische Satelliten können ohne Benutzer-ID laufen;
@@ -127,7 +140,9 @@ Zugriffskontrolle ist ein eigener, noch nicht implementierter Schritt.
    ohne Netz und ohne produktive Konfiguration.
 3. Private Konfiguration und freigegebene Konten/Pipelines verifizieren;
    unbekannte lokale Satelliten dürfen nicht aufgezeichnet werden.
-4. Je ein realer Text- und Sprachdialog über native Intents und LLM,
+4. Tatsächliche lokale TTS-Engine und fehlende Altgrammatik prüfen;
+   Wechsel des Konversationsagenten nach Recall darf private Inhalte nicht
+   in dessen ChatLog übertragen. Je ein realer Text- und Sprachdialog über native Intents und LLM,
    korrelierter Nachweis der endgültigen Antwort und des tatsächlichen
    Abrufs durch dasselbe Konto. Fremder Abruf und Löschung werden verweigert.
 5. Neustart und Wiederabruf; Fehler/Abbruch ohne erfundene Antwort,

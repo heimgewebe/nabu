@@ -158,10 +158,6 @@
     "prompt-addendum.txt": {
       "sha256": "5b0daa98c4c56c73db47ff21f3b8ae7b4131c1cf0b652134d07f1e1f8288c5ec",
       "bytes": 774
-    },
-    "private_briefing_commands.yaml": {
-      "sha256": "221d4a8f1a6ecb258e4d74562b9049c7b23562d7e1997e72b0e46ab91b3ee1c6",
-      "bytes": 699
     }
   }
 }

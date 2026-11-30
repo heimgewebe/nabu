@@ -72,11 +72,12 @@ class CapturePolicy:
     owners: frozenset[str]
     pipelines: frozenset[str]
     native_briefings: bool = False
+    briefing_tts_engines: frozenset[str] = frozenset()
 
     @classmethod
     def from_config(cls, config):
         if (not isinstance(config, dict) or not {"owners", "pipelines"} <= set(config)
-                or set(config) - {"owners", "pipelines", "briefing_model", "native_briefings"}):
+                or set(config) - {"owners", "pipelines", "briefing_model", "native_briefings", "briefing_tts_engines"}):
             raise ValueError("memory requires explicit owners and pipelines")
         values = []
         for field in ("owners", "pipelines"):
@@ -87,7 +88,10 @@ class CapturePolicy:
         native = config.get("native_briefings", False)
         if type(native) is not bool:
             raise ValueError("native_briefings must be boolean")
-        return cls(*values, native)
+        engines = config.get("briefing_tts_engines", [])
+        if not isinstance(engines, list) or not all(_identity(x) for x in engines):
+            raise ValueError("briefing_tts_engines must be an explicit list")
+        return cls(*values, native, frozenset(engines))
 
     def permits(self, owner, pipeline):
         return _identity(owner) and _identity(pipeline) and owner in self.owners and pipeline in self.pipelines
@@ -398,41 +402,79 @@ async def _semantic_briefing(model, evidence):
     return _excerpt(message["content"], BRIEFING_MAX_SPEECH)
 
 
-def register_native_briefing(hass, policy, build_briefing):
-    """Native-only spoken recall, explicitly enabled and account-bound.
+def install_private_recall(hass, policy, build_briefing):
+    """Intercept explicit recall before HA enters the shared conversation log.
 
-    Never return transcript content to an LLM IntentTool invocation (which has
-    text_input=None) or to a physical satellite. Use a separate local-native
-    Assist session; do not switch that conversation to a cloud agent.
+    Do not register an IntentTool or append the answer to any agent chat log.
+    The actual pipeline still delivers the result via its normal event/TTS path.
+    HA administrators and its own pipeline debug/TTS storage remain trusted.
     """
-    from homeassistant.components.conversation import HOME_ASSISTANT_AGENT
-    from homeassistant.helpers import intent
+    from homeassistant.const import __version__
+    if __version__ != SUPPORTED_HA_VERSION:
+        return False
+    try:
+        from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
+        from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
+        from homeassistant.components.conversation import ConversationResult
+        from homeassistant.components.conversation.chat_log import current_chat_log
+        from homeassistant.helpers.chat_session import async_get_chat_session
+        from homeassistant.helpers.intent import IntentResponse
 
-    class PrivateBriefing(intent.IntentHandler):
-        intent_type = "NabuPrivateBriefing"
-        platforms = {"conversation"}
+        original = _DefaultPipelineProcessor.recognize_intent
+        if (tuple(inspect.signature(original).parameters) != (
+                "self", "intent_input", "conversation_id", "conversation_extra_system_prompt")
+                or not inspect.iscoroutinefunction(original)
+                or getattr(original, "_nabu_private_recall", False)):
+            return False
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
 
-        async def async_handle(self, intent_obj):
-            response = intent_obj.create_response()
-            days = _native_briefing_days(intent_obj.text_input)
-            owner = intent_obj.context.user_id
-            if (days is None or not _identity(owner) or owner not in policy.owners
-                    or intent_obj.platform != "conversation"
-                    or intent_obj.assistant != "conversation"
-                    or intent_obj.conversation_agent_id != HOME_ASSISTANT_AGENT
-                    or intent_obj.satellite_id is not None):
-                response.async_set_speech(
-                    "Private Gesprächsbriefings sind nur in einer angemeldeten lokalen Assist-Sitzung verfügbar."
-                )
-                return response
+    @wraps(original)
+    async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
+        host = self.host
+        days = _native_briefing_days(intent_input)
+        if host.hass is not hass or days is None:
+            return await original(self, intent_input, conversation_id,
+                                  conversation_extra_system_prompt)
+
+        # Never pass a recognized recall to the general agent, even on denial.
+        speech = "Private Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar."
+        owner = host.context.user_id
+        text_only = host.end_stage == "intent"
+        local_tts = (host.end_stage == "tts"
+                     and host.pipeline.tts_engine in policy.briefing_tts_engines)
+        if (policy.permits(owner, host.pipeline.id) and host.satellite_id is None
+                and (text_only or local_tts) and current_chat_log.get() is None):
             try:
-                result = await build_briefing(owner, {"days": days})
-                response.async_set_speech(result["speech"])
+                # The outer websocket session may not yet be user-bound.
+                # Preserve HA's normal ownership check before retrieving anything.
+                with async_get_chat_session(hass, conversation_id, context=host.context) as session:
+                    if session.user_id == owner and session.conversation_id == conversation_id:
+                        result = await build_briefing(owner, {"days": days})
+                        speech = result["speech"]
             except Exception:
-                response.async_set_speech("Das private Gesprächsbriefing ist derzeit nicht verfügbar.")
-            return response
+                # Do not log history, session identifiers or raw exception details.
+                _LOGGER.warning("NABU memory: private recall unavailable")
 
-    intent.async_register(hass, PrivateBriefing())
+        # No chat-log delta or continued-conversation agent is emitted. The
+        # normal processor sends the returned speech to TTS, if requested.
+        host.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
+            "engine": "nabu_private_recall", "language": host.pipeline.conversation_language,
+            "intent_input": intent_input, "conversation_id": conversation_id,
+            "device_id": host.device_id, "satellite_id": host.satellite_id,
+            "prefer_local_intents": True,
+        }))
+        response = IntentResponse(language=host.pipeline.conversation_language)
+        response.async_set_speech(speech)
+        result = ConversationResult(response=response, conversation_id=conversation_id)
+        host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
+            "processed_locally": True, "intent_output": result.as_dict(),
+        }))
+        return speech, False
+
+    recognize_intent._nabu_private_recall = True
+    _DefaultPipelineProcessor.recognize_intent = recognize_intent
+    return True
 
 
 def _open_store(hass):
@@ -460,6 +502,7 @@ async def async_setup_memory(hass, config):
         _LOGGER.warning("NABU memory: invalid local briefing model; using excerpts")
     model_lock = asyncio.Lock()
     capture_active = False
+    private_recall_active = False
 
     def owner_for(call):
         owner = call.context.user_id
@@ -515,13 +558,11 @@ async def async_setup_memory(hass, config):
         return {"speech": speech, "mode": mode, "start": evidence["start"],
                 "end": evidence["end"], "total_turns": total,
                 "included_turns": evidence["included_turns"],
-                "truncated": evidence["truncated"], "capture_active": capture_active}
+                "truncated": evidence["truncated"], "capture_active": capture_active,
+                "private_recall_active": private_recall_active}
 
     async def briefing(call):
         return await build_briefing(owner_for(call), call.data)
-
-    if policy.native_briefings:
-        register_native_briefing(hass, policy, build_briefing)
 
     async def delete_turn(call):
         owner = owner_for(call)
@@ -556,6 +597,10 @@ async def async_setup_memory(hass, config):
     hass.services.async_register("nabu_web", "delete_conversation_turn", delete_turn,
                                  supports_response=SupportsResponse.ONLY)
     capture_active = install_capture(hass, store, policy)
+    if capture_active and policy.native_briefings:
+        private_recall_active = install_private_recall(hass, policy, build_briefing)
+        if not private_recall_active:
+            _LOGGER.warning("NABU memory: private speech recall unavailable; use authenticated service")
     if not capture_active:
         _LOGGER.warning("NABU memory: unsupported HA capture contract; history remains accessible")
         return False

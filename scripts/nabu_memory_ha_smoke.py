@@ -17,14 +17,14 @@ from types import ModuleType, SimpleNamespace
 
 from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
 from homeassistant.components.assist_pipeline.run import KEY_ASSIST_PIPELINE, PipelineRun
-from homeassistant.components.conversation import ConversationResult, HOME_ASSISTANT_AGENT
+from homeassistant.components.conversation import ConversationResult
+from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
+from homeassistant.components.conversation import chat_log
+from homeassistant.helpers import chat_session
 from homeassistant.const import __version__
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.intent import IntentResponse
-from homeassistant.helpers import intent
-import hassil
-import yaml
 
 PACKAGE = "_nabu_memory_smoke"
 package = ModuleType(PACKAGE)
@@ -60,9 +60,10 @@ async def main():
             async_add_executor_job=executor, async_create_task=schedule,
         )
         original = PipelineRun.process_event
+        original_recognize = _DefaultPipelineProcessor.recognize_intent
         assert await memory.async_setup_memory(hass, {
             "owners": ["synthetic-a", "synthetic-b"], "pipelines": ["test-pipeline"],
-            "native_briefings": True
+            "native_briefings": True, "briefing_tts_engines": ["tts.piper"]
         })
         try:
             now = datetime.now(timezone.utc)
@@ -119,28 +120,49 @@ async def main():
             assert "Synthetic question 0" in brief_a["speech"]
             assert "Synthetic question 1" not in brief_a["speech"]
 
-            grammar = Path(package.__path__[0]) / "assist_profile/private_briefing_commands.yaml"
-            intents = hassil.Intents.from_dict(yaml.safe_load(grammar.read_text()))
             phrase = "Briefe mich über die letzten beiden Tage"
-            recognized = hassil.recognize(phrase, intents)
-            assert recognized is not None and recognized.intent.name == "NabuPrivateBriefing"
-            handler = next(h for h in intent.async_get(hass) if h.intent_type == "NabuPrivateBriefing")
+            assert brief_a["private_recall_active"]
+            assert getattr(_DefaultPipelineProcessor.recognize_intent, "_nabu_private_recall", False)
+            assert not hass.data.get(chat_log.DATA_CHAT_LOGS)
 
-            async def native(owner, *, text=phrase, agent=HOME_ASSISTANT_AGENT, satellite=None):
-                obj = intent.Intent(hass, "conversation", "NabuPrivateBriefing", {}, text,
-                                    Context(user_id=owner), "de", assistant="conversation",
-                                    conversation_agent_id=agent, satellite_id=satellite)
-                answer = await handler.async_handle(obj)
-                return answer.speech["plain"]["speech"]
+            async def recall(owner, *, bound="synthetic-a", pipeline="test-pipeline",
+                             satellite=None, end="intent", engine="tts.piper"):
+                run = object.__new__(PipelineRun)
+                run.hass, run.id = hass, "recall-run"
+                run.context = Context(user_id=owner)
+                run.pipeline = SimpleNamespace(id=pipeline, conversation_language="de", tts_engine=engine)
+                run.event_callback = callbacks.append
+                if pipeline not in hass.data[KEY_ASSIST_PIPELINE].pipeline_debug:
+                    hass.data[KEY_ASSIST_PIPELINE].pipeline_debug[pipeline] = {}
+                hass.data[KEY_ASSIST_PIPELINE].pipeline_debug[pipeline][run.id] = SimpleNamespace(events=[])
+                processor = object.__new__(_DefaultPipelineProcessor)
+                processor.host = SimpleNamespace(hass=hass, context=run.context, pipeline=run.pipeline,
+                                                 satellite_id=satellite, device_id=None, end_stage=end,
+                                                 process_event=run.process_event)
+                session = chat_session.ChatSession("recall-session")
+                session.user_id = bound
+                token = chat_session.current_session.set(session)
+                try:
+                    result, area = await processor.recognize_intent(phrase, session.conversation_id, None)
+                finally:
+                    chat_session.current_session.reset(token)
+                assert area is False
+                assert not hass.data.get(chat_log.DATA_CHAT_LOGS)
+                assert callbacks[-1].data["intent_output"]["response"]["speech"]["plain"]["speech"] == result
+                return result
 
-            assert "Synthetic question 0" in await native("synthetic-a")
-            assert "Synthetic question" not in await native("synthetic-a", text=None)
-            assert "Synthetic question" not in await native("synthetic-a", agent="conversation.ollama")
-            assert "Synthetic question" not in await native("synthetic-a", satellite="assist_satellite.shared")
-            assert "Synthetic question" not in await native(None)
-            print(f"PASS HA {__version__}: actual PipelineRun events, response serialization, two owner scopes, guest rejection, native private briefing and grammar")
+            assert "Synthetic question 0" in await recall("synthetic-a")
+            assert "Synthetic question 0" in await recall("synthetic-a", end="tts")
+            for changes in ({"bound": "synthetic-b"}, {"satellite": "shared"},
+                            {"pipeline": "other"}, {"end": "tts", "engine": "tts.cloud"}):
+                assert "Synthetic question" not in await recall("synthetic-a", **changes)
+            assert "Synthetic question" not in await recall(None)
+            assert "Synthetic question" not in await recall("synthetic-b")
+            assert len(jobs) == 2  # Recall responses must not be re-captured.
+            print(f"PASS HA {__version__}: real pipeline events, owner isolation, direct private recall outside shared chat logs")
         finally:
             PipelineRun.process_event = original
+            _DefaultPipelineProcessor.recognize_intent = original_recognize
 
 
 if __name__ == "__main__":

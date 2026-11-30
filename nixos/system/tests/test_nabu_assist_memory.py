@@ -1,5 +1,6 @@
 """Synthetic event/identity tests; no real user conversations or biometrics."""
 import asyncio
+from contextlib import contextmanager
 import importlib
 import sys
 import tempfile
@@ -345,10 +346,6 @@ class BriefingContractTest(unittest.TestCase):
         self.assertIsNone(event("intent-start", {**START, "intent_input": "Privates Gesprächsbriefing!"}))
         self.assertIsNone(event("intent-end", END))
         self.assertEqual(capture.pending, {})
-        grammar = (Path(__file__).resolve().parents[1] / "nabu" / "assist_profile" /
-                   "private_briefing_commands.yaml").read_text()
-        sentences = [line.strip()[3:-1] for line in grammar.splitlines() if line.strip().startswith('- "')]
-        self.assertEqual({x.casefold() for x in sentences}, set(memory._NATIVE_BRIEFING_PHRASES))
         self.assertEqual(memory._native_briefing_days("Briefe mich über die letzten beiden Tage."), 2)
 
     def test_model_config_rejects_remote_or_unpinned(self):
@@ -362,39 +359,85 @@ class BriefingContractTest(unittest.TestCase):
                          ("local:tag", "a" * 64))
 
 
-class NativeBriefingTest(unittest.IsolatedAsyncioTestCase):
-    async def test_llm_satellite_guest_and_wrong_agent_never_read_history(self):
-        handlers = []
-        fake_intent = types.SimpleNamespace(IntentHandler=object,
-                                            async_register=lambda hass, h: handlers.append(h))
-        modules = {
-            "homeassistant.components.conversation": types.SimpleNamespace(HOME_ASSISTANT_AGENT="conversation.home_assistant"),
-            "homeassistant.helpers": types.SimpleNamespace(intent=fake_intent),
-        }
+class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
+    async def test_private_recall_is_not_given_to_any_agent_or_chat_log(self):
+        hass = object()
         build = AsyncMock(return_value={"speech": "PRIVATE-ALICE"})
-        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"native"}), True)
+        delegated = []
+        events = []
+        session_owner = "alice"
+        active_log = None
+        class Processor:
+            async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
+                delegated.append(intent_input)
+                return "ordinary response", False
+
+        @contextmanager
+        def session(hass_obj, conversation_id, *, context):
+            if session_owner != context.user_id:
+                raise RuntimeError("session owner mismatch")
+            yield types.SimpleNamespace(user_id=session_owner, conversation_id=conversation_id)
+
+        class Response:
+            def __init__(self, language):
+                self.speech = None
+            def async_set_speech(self, speech):
+                self.speech = speech
+
+        class Result:
+            def __init__(self, response, conversation_id):
+                self.response, self.conversation_id = response, conversation_id
+            def as_dict(self):
+                return {"conversation_id": self.conversation_id, "response": {
+                    "speech": {"plain": {"speech": self.response.speech}}}}
+
+        modules = {
+            "homeassistant.const": types.SimpleNamespace(__version__=memory.SUPPORTED_HA_VERSION),
+            "homeassistant.components.assist_pipeline.default_pipeline": types.SimpleNamespace(_DefaultPipelineProcessor=Processor),
+            "homeassistant.components.assist_pipeline.models": types.SimpleNamespace(
+                PipelineEvent=lambda kind, data: (kind, data),
+                PipelineEventType=types.SimpleNamespace(INTENT_START="intent-start", INTENT_END="intent-end")),
+            "homeassistant.components.conversation": types.SimpleNamespace(ConversationResult=Result),
+            "homeassistant.components.conversation.chat_log": types.SimpleNamespace(
+                current_chat_log=types.SimpleNamespace(get=lambda: active_log)),
+            "homeassistant.helpers.chat_session": types.SimpleNamespace(async_get_chat_session=session),
+            "homeassistant.helpers.intent": types.SimpleNamespace(IntentResponse=Response),
+        }
+        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), True,
+                                      frozenset({"tts.piper"}))
         with patch.dict(sys.modules, modules):
-            memory.register_native_briefing(object(), policy, build)
-        handler = handlers[0]
-        self.assertEqual(handler.intent_type, "NabuPrivateBriefing")
-        async def invoke(**changes):
-            speech = []
-            opts = dict(text_input="Privates Gesprächsbriefing", context=types.SimpleNamespace(user_id="alice"),
-                        platform="conversation", assistant="conversation",
-                        conversation_agent_id="conversation.home_assistant", satellite_id=None,
-                        create_response=lambda: types.SimpleNamespace(async_set_speech=speech.append))
-            opts.update(changes)
-            await handler.async_handle(types.SimpleNamespace(**opts))
-            return speech[0]
-        for changes in ({"text_input": None}, {"text_input": "not a recall"},
-                        {"context": types.SimpleNamespace(user_id=None)},
-                        {"context": types.SimpleNamespace(user_id="bob")},
-                        {"satellite_id": "shared-speaker"}, {"conversation_agent_id": "conversation.ollama"},
-                        {"platform": "other"}, {"assistant": None}):
-            self.assertNotIn("PRIVATE", await invoke(**changes))
+            self.assertTrue(memory.install_private_recall(hass, policy, build))
+            self.assertFalse(memory.install_private_recall(hass, policy, build))
+        async def invoke(owner="alice", pipeline="nabu", satellite=None, end="intent",
+                         engine="tts.piper", text="Privates Gesprächsbriefing"):
+            proc = Processor()
+            proc.host = types.SimpleNamespace(
+                hass=hass, context=types.SimpleNamespace(user_id=owner), satellite_id=satellite,
+                device_id=None, end_stage=end, process_event=events.append,
+                pipeline=types.SimpleNamespace(id=pipeline, tts_engine=engine, conversation_language="de"))
+            return await proc.recognize_intent(text, "session", None)
+
+        for changes in ({"owner": None}, {"owner": "bob"}, {"pipeline": "other"},
+                        {"satellite": "shared-speaker"}, {"end": "tts", "engine": "tts.cloud"}):
+            self.assertNotIn("PRIVATE", (await invoke(**changes))[0])
+        session_owner = "bob"
+        self.assertNotIn("PRIVATE", (await invoke())[0])
+        session_owner = "alice"
+        active_log = object()
+        self.assertNotIn("PRIVATE", (await invoke())[0])
+        active_log = None
         build.assert_not_awaited()
-        self.assertEqual(await invoke(), "PRIVATE-ALICE")
-        build.assert_awaited_once_with("alice", {"days": 2})
+        self.assertEqual(delegated, [])
+        self.assertEqual(await invoke(), ("PRIVATE-ALICE", False))
+        self.assertEqual(await invoke(end="tts"), ("PRIVATE-ALICE", False))
+        self.assertEqual(build.await_count, 2)
+        self.assertEqual(events[-1][1]["intent_output"]["response"]["speech"]["plain"]["speech"], "PRIVATE-ALICE")
+        self.assertEqual(await invoke(text="normale Frage"), ("ordinary response", False))
+        self.assertEqual(delegated, ["normale Frage"])
+
+    def test_incompatible_ha_version_does_not_install_hook(self):
+        with patch.dict(sys.modules, {"homeassistant.const": types.SimpleNamespace(__version__="future")}):
+            self.assertFalse(memory.install_private_recall(object(), None, None))
 
 
 class LocalModelTest(unittest.IsolatedAsyncioTestCase):
