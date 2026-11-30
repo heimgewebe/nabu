@@ -3,6 +3,7 @@ import importlib.util
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
+import sqlite3
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -94,6 +95,27 @@ class ConversationMemoryTest(unittest.TestCase):
             self.read(limit=0)
         with self.assertRaises(ValueError):
             self.read(limit=True)
+
+    def test_legacy_schema_migration_preserves_rows_and_provenance(self):
+        legacy = self.path.with_name("legacy.sqlite3")
+        fd = legacy.open("xb")
+        fd.close()
+        legacy.chmod(0o600)
+        with sqlite3.connect(legacy) as db:
+            db.execute("""CREATE TABLE turns (
+                owner TEXT NOT NULL, turn_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                occurred_at TEXT NOT NULL, input_text TEXT NOT NULL, response_text TEXT,
+                status TEXT NOT NULL, speaker_ref TEXT,
+                speaker_source TEXT NOT NULL DEFAULT 'unknown', PRIMARY KEY(owner, turn_id))""")
+            db.execute("INSERT INTO turns(owner,turn_id,conversation_id,occurred_at,input_text,response_text,status) VALUES(?,?,?,?,?,?,?)",
+                       ("owner-A", "legacy", "dialog", self.when.isoformat(timespec="microseconds"),
+                        "Alt", "Antwort", "completed"))
+        self.store = memory.ConversationMemory(legacy)
+        self.assertEqual(self.read()[0]["input_text"], "Alt")
+        self.assertIsNone(self.read()[0]["pipeline_id"])
+        self.put(pipeline_id="nabu", processed_locally=True)
+        self.assertFalse(self.put(pipeline_id="nabu", processed_locally=True))
+        self.assertIs(next(row for row in self.read() if row["turn_id"] == "turn-1")["processed_locally"], True)
 
     def test_private_storage_and_symlink(self):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
