@@ -4,6 +4,12 @@ Check an immutable Git revision before applying it. Review any differences first
     python3 scripts/nabu_deploy.py --check --revision <merged-commit>
     python3 scripts/nabu_deploy.py --apply --revision <merged-commit> --expect-drift <fingerprint>
 
+A managed NixOS generation may instead supply an immutable Nix store release
+descriptor, containing the pinned revision and its source store path:
+    nabu-deploy --check
+    nabu-deploy --apply --expect-drift <fingerprint>
+The host wrapper fixes --pinned-release to the generation's descriptor.
+
 No private HA options, Chrome extension, credentials, or other services are modified.
 A failed activation restores the changed package files from a private backup.
 """
@@ -77,6 +83,35 @@ def load_release(repo, revision):
         timeout=15) for name in FILES}
     validate_release(files)
     return commit, files
+
+
+def load_pinned_release(manifest, *, store_root=Path("/nix/store")):
+    """Read the source identity bound by the active Nix generation, never a worktree."""
+    def store_object(value):
+        if not isinstance(value, (str, Path)):
+            raise ValueError("pinned release must name a Nix store object")
+        path = Path(value)
+        if (path.parent != store_root
+                or not re.fullmatch(r"[0-9a-z]{32}-.+", path.name)
+                or path.resolve(strict=True) != path):
+            raise ValueError("pinned release must name an exact Nix store object")
+        return path
+
+    descriptor = read_file(store_object(manifest))
+    if descriptor is None:
+        raise ValueError("missing pinned release descriptor")
+    data = json.loads(descriptor)
+    if not isinstance(data, dict) or set(data) != {"revision", "source"}:
+        raise ValueError("invalid pinned release descriptor")
+    revision = data["revision"]
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("pinned release requires an exact Git revision")
+    source = store_object(data["source"]) / "nixos/system/nabu"
+    if source.resolve(strict=True) != source or not source.is_dir():
+        raise ValueError("invalid pinned NABU source directory")
+    files = {name: read_file(source / name) for name in FILES}
+    validate_release(files)
+    return revision, files
 
 
 def plan(target, commit, release, current):
@@ -201,14 +236,21 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--apply", action="store_true")
-    parser.add_argument("--revision", default="HEAD", help="Git release revision; exact commit for --apply")
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--revision", help="Git release revision; exact commit for --apply")
+    origin.add_argument("--pinned-release", type=Path,
+                        help="immutable release descriptor supplied by the NixOS generation")
     parser.add_argument("--expect-drift", help="fingerprint printed by --check for that release")
     args = parser.parse_args(argv)
-    if args.apply and (not re.fullmatch("[0-9a-f]{40}", args.revision)
-                       or not re.fullmatch("[0-9a-f]{64}", args.expect_drift or "")):
-        parser.error("--apply requires an exact Git commit and --expect-drift from --check")
+    if args.apply and (not re.fullmatch("[0-9a-f]{64}", args.expect_drift or "")
+                       or (args.pinned_release is None
+                           and not re.fullmatch("[0-9a-f]{40}", args.revision or ""))):
+        parser.error("--apply requires an exact Git commit or pinned release and --expect-drift from --check")
     try:
-        commit, release = load_release(REPO, args.revision)
+        if args.pinned_release is not None:
+            commit, release = load_pinned_release(args.pinned_release)
+        else:
+            commit, release = load_release(REPO, args.revision or "HEAD")
         if args.check:
             result = plan(TARGET, commit, release, snapshot(TARGET))
             result["status"] = "drift" if result["changed"] else "current"
