@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import sqlite3
+from contextlib import closing
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -101,7 +102,7 @@ class ConversationMemoryTest(unittest.TestCase):
         fd = legacy.open("xb")
         fd.close()
         legacy.chmod(0o600)
-        with sqlite3.connect(legacy) as db:
+        with closing(sqlite3.connect(legacy)) as db, db:
             db.execute("""CREATE TABLE turns (
                 owner TEXT NOT NULL, turn_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
                 occurred_at TEXT NOT NULL, input_text TEXT NOT NULL, response_text TEXT,
