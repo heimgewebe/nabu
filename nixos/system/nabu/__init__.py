@@ -116,4 +116,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             _LOGGER.warning("Nabu: compatible HassLightSet handler not found; capability guard not installed")
 
     async_at_started(hass, register_after_start)
+    options = config.get("nabu_web")
+    if isinstance(options, dict) and "memory" in options:
+        try:
+            from .assist_memory import async_setup_memory
+
+            await async_setup_memory(hass, options["memory"])
+        except Exception:
+            _LOGGER.warning("Nabu: optional conversation memory setup failed")
     return True

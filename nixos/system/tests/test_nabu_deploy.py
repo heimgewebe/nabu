@@ -87,6 +87,42 @@ class DeployTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing or empty release"):
             nabu.load_pinned_release(descriptor, store_root=store)
 
+    def test_legacy_pinned_release_and_rollback_preserve_private_data(self):
+        store, source, descriptor = self.pinned_fixture()
+        component = source / "nixos/system/nabu"
+        (component / "manifest.json").write_bytes(b'{"domain":"nabu_web","version":"0.1.0"}\n')
+        for name in nabu.MEMORY_FILES:
+            (component / name).unlink()
+        _, release = nabu.load_pinned_release(descriptor, store_root=store)
+        self.assertTrue(all(release[name] is None for name in nabu.MEMORY_FILES))
+        private = self.target.parent / "private-turns.sqlite3"
+        private.write_bytes(b"synthetic data")
+        self.release = release
+        result = self.apply()
+        self.assertEqual(result["status"], "applied")
+        self.assertTrue(all(not (self.target / name).exists() for name in nabu.MEMORY_FILES))
+        self.assertEqual(private.read_bytes(), b"synthetic data")
+
+    def test_memory_release_missing_pair_is_rejected(self):
+        self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.2.0"}\n'
+        self.release["assist_memory.py"] = None
+        with self.assertRaisesRegex(ValueError, "missing or partial"):
+            nabu.validate_release(self.release)
+        self.release["conversation_memory.py"] = None
+        with self.assertRaisesRegex(ValueError, "missing or partial"):
+            nabu.validate_release(self.release)
+
+    def test_failed_legacy_rollback_restores_memory_modules(self):
+        before = nabu.snapshot(self.target)
+        self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.1.0"}\n'
+        for name in nabu.MEMORY_FILES:
+            self.release[name] = None
+        def fail():
+            raise RuntimeError("synthetic smoke failure")
+        with self.assertRaisesRegex(RuntimeError, "original package restored"):
+            self.apply(smoke=fail)
+        self.assertEqual(nabu.snapshot(self.target), before)
+
     def test_pinned_release_does_not_accept_revision_override(self):
         with self.assertRaises(SystemExit) as caught:
             nabu.main(["--check", "--pinned-release", "/nix/store/fake",

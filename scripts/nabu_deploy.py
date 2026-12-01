@@ -1,4 +1,4 @@
-"""Deploy only Nabu's six Home Assistant custom-component files.
+"""Deploy only Nabu's allowlisted Home Assistant custom-component files.
 
 Check an immutable Git revision before applying it. Review any differences first:
     python3 scripts/nabu_deploy.py --check --revision <merged-commit>
@@ -29,8 +29,10 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-FILES = ("__init__.py", "manifest.json", "llm.py", "grabowski_client.py",
-         "chatgpt_client.py", "radio.py")
+CORE_FILES = ("__init__.py", "manifest.json", "llm.py", "grabowski_client.py",
+              "chatgpt_client.py", "radio.py")
+MEMORY_FILES = ("conversation_memory.py", "assist_memory.py")
+FILES = CORE_FILES + MEMORY_FILES
 REPO = Path(__file__).resolve().parents[1]
 TARGET = Path.home() / ".local/share/heimgewebe/home-assistant/custom_components/nabu_web"
 BACKUPS = Path.home() / ".local/state/nabu-deploy"
@@ -64,7 +66,7 @@ def snapshot(target):
 
 
 def validate_release(files):
-    for name in FILES:
+    for name in CORE_FILES:
         if not isinstance(files.get(name), bytes) or not files[name]:
             raise ValueError(f"missing or empty release file: {name}")
         if name.endswith(".py"):
@@ -72,15 +74,28 @@ def validate_release(files):
     manifest = json.loads(files["manifest.json"])
     if not isinstance(manifest, dict) or manifest.get("domain") != "nabu_web":
         raise ValueError("manifest domain is not nabu_web")
+    present = [name for name in MEMORY_FILES if files.get(name) is not None]
+    if not present and manifest.get("version") == "0.1.0":
+        return  # Pre-memory releases remain valid rollback targets.
+    if len(present) != len(MEMORY_FILES):
+        raise ValueError("missing or partial conversation memory release")
+    for name in MEMORY_FILES:
+        if not isinstance(files[name], bytes) or not files[name]:
+            raise ValueError(f"missing or empty release file: {name}")
+        ast.parse(files[name].decode("utf-8"), filename=name)
 
 
 def load_release(repo, revision):
     commit = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "--verify", revision + "^{commit}"],
         text=True, timeout=15).strip()
-    files = {name: subprocess.check_output(
-        ["git", "-C", str(repo), "show", f"{commit}:nixos/system/nabu/{name}"],
-        timeout=15) for name in FILES}
+    paths = {name: f"nixos/system/nabu/{name}" for name in FILES}
+    present = set(subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "--name-only", "-r", commit, "--", *paths.values()],
+        text=True, timeout=15).splitlines())
+    files = {name: (subprocess.check_output(
+        ["git", "-C", str(repo), "show", f"{commit}:{path}"], timeout=15)
+        if path in present else None) for name, path in paths.items()}
     validate_release(files)
     return commit, files
 
@@ -201,7 +216,10 @@ def deploy(target, backups, commit, release, expected, *,
         for name in changed:
             if read_file(target / name) != before[name]:
                 raise RuntimeError(f"installed file changed during deploy: {name}")
-            atomic_write(target / name, release[name])
+            if release[name] is None:
+                (target / name).unlink()
+            else:
+                atomic_write(target / name, release[name])
             written.append(name)
         import_smoke()
         restarted = True
