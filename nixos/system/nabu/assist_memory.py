@@ -23,6 +23,8 @@ _LOGGER = logging.getLogger(__name__)
 SUPPORTED_HA_VERSION = "2026.11.2"
 MEMORY_TOOL_POLICY = "nabu_web.personal_memory_policy"
 LOCAL_MEMORY_AGENT = "conversation.nabu_ki_lokal"
+LOCAL_MEMORY_STT = "stt.faster_whisper"
+LOCAL_MEMORY_TTS = "tts.piper"
 MAX_PENDING = 128
 MAX_WRITES = 128
 BRIEFING_MAX_TURNS = 100
@@ -103,6 +105,17 @@ class CapturePolicy:
         return _identity(owner) and _identity(pipeline) and owner in self.owners and pipeline in self.pipelines
 
 
+def memory_routes_local(policy, pipelines):
+    """The ordinary local agent must not be reachable via an unapproved speech route."""
+    return all(
+        pipe.id in policy.pipelines
+        and pipe.stt_engine in (None, LOCAL_MEMORY_STT)
+        and (pipe.tts_engine is None or
+             (pipe.tts_engine == LOCAL_MEMORY_TTS and pipe.tts_engine in policy.briefing_tts_engines))
+        for pipe in pipelines if pipe.conversation_engine == LOCAL_MEMORY_AGENT
+    )
+
+
 def memory_tool_available(hass, llm_context):
     """Use only the existing local Ollama agent and its authenticated account.
 
@@ -113,11 +126,26 @@ def memory_tool_available(hass, llm_context):
         return False
     policy = hass.data.get(MEMORY_TOOL_POLICY)
     owner = getattr(getattr(llm_context, "context", None), "user_id", None)
-    return (isinstance(policy, CapturePolicy) and policy.semantic_memory
+    if not (isinstance(policy, CapturePolicy) and policy.semantic_memory
             and _identity(owner) and owner in policy.owners
             and llm_context.platform == "ollama"
             and llm_context.agent_id == LOCAL_MEMORY_AGENT
-            and llm_context.assistant == "conversation")
+            and llm_context.assistant == "conversation"):
+        return False
+    try:
+        from homeassistant.components.assist_pipeline.pipeline import async_get_pipelines
+        if not memory_routes_local(policy, async_get_pipelines(hass)):
+            return False
+        # A registered shared satellite is not a personal account device.
+        # Ordinary authenticated app and text clients remain supported.
+        if llm_context.device_id is not None:
+            from homeassistant.helpers import entity_registry as er
+            if any(e.entity_id.startswith("assist_satellite.")
+                   for e in er.async_entries_for_device(er.async_get(hass), llm_context.device_id)):
+                return False
+        return True
+    except (ImportError, AttributeError, KeyError, TypeError):
+        return False
 
 
 @dataclass(frozen=True)

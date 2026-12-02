@@ -490,18 +490,40 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delegated, ["normale Frage", "Was weißt du über Lernen?", "Merke dir, dass Bilder helfen."])
 
     def test_memory_access_uses_existing_local_agent_and_account(self):
-        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), semantic_memory=True)
+        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}),
+                                      briefing_tts_engines=frozenset({"tts.piper"}), semantic_memory=True)
         hass = types.SimpleNamespace(data={memory.MEMORY_TOOL_POLICY: policy})
-        def ctx(owner="alice", platform="ollama", agent_id=memory.LOCAL_MEMORY_AGENT, assistant="conversation"):
+        def ctx(owner="alice", platform="ollama", agent_id=memory.LOCAL_MEMORY_AGENT,
+                assistant="conversation", device_id=None):
             return types.SimpleNamespace(context=types.SimpleNamespace(user_id=owner), platform=platform,
-                                         agent_id=agent_id, assistant=assistant)
-        self.assertTrue(memory.memory_tool_available(hass, ctx()))
-        for candidate in (ctx(owner=None), ctx(owner="bob"), ctx(platform="openai_conversation"),
-                          ctx(agent_id="conversation.other"), ctx(assistant="ai_task")):
-            self.assertFalse(memory.memory_tool_available(hass, candidate))
+                                         agent_id=agent_id, assistant=assistant, device_id=device_id)
+        def pipe(**changes):
+            return types.SimpleNamespace(**({"id": "nabu", "conversation_engine": memory.LOCAL_MEMORY_AGENT,
+                                             "stt_engine": "stt.faster_whisper", "tts_engine": "tts.piper"} | changes))
+        pipeline = types.SimpleNamespace(async_get_pipelines=lambda _: [pipe()])
+        registry = types.SimpleNamespace(async_get=lambda _: object(),
+                                         async_entries_for_device=lambda _, device: [
+                                             types.SimpleNamespace(entity_id="assist_satellite.shared")
+                                         ] if device == "satellite" else [])
+        helpers = types.SimpleNamespace(entity_registry=registry)
+        with patch.dict(sys.modules, {"homeassistant.components.assist_pipeline.pipeline": pipeline,
+                                      "homeassistant.helpers": helpers}):
+            self.assertTrue(memory.memory_tool_available(hass, ctx()))
+            self.assertTrue(memory.memory_tool_available(hass, ctx(device_id="app")))
+            for candidate in (ctx(owner=None), ctx(owner="bob"), ctx(platform="openai_conversation"),
+                              ctx(agent_id="conversation.other"), ctx(assistant="ai_task"),
+                              ctx(device_id="satellite")):
+                self.assertFalse(memory.memory_tool_available(hass, candidate))
+            for changes in ({"id": "unapproved"}, {"stt_engine": "stt.cloud"},
+                            {"tts_engine": "tts.cloud"}):
+                pipeline.async_get_pipelines = lambda _, c=changes: [pipe(), pipe(**c)]
+                self.assertFalse(memory.memory_tool_available(hass, ctx()))
+            pipeline.async_get_pipelines = lambda _: [pipe(), pipe(conversation_engine="conversation.other",
+                                                                   tts_engine="tts.cloud")]
+            self.assertTrue(memory.memory_tool_available(hass, ctx()))
+            hass.data.clear()
+            self.assertFalse(memory.memory_tool_available(hass, ctx()))
         self.assertFalse(memory.memory_tool_available(None, None))
-        hass.data.clear()
-        self.assertFalse(memory.memory_tool_available(hass, ctx()))
 
     def test_incompatible_ha_version_does_not_install_hook(self):
         with patch.dict(sys.modules, {"homeassistant.const": types.SimpleNamespace(__version__="future")}):

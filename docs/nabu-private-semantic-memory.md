@@ -35,17 +35,33 @@ modellgenerierte Berechtigung. Andere Agenten, AI-Tasks, anonyme Sitzungen
 und externe Werkzeugaufrufe erhalten das persönliche Werkzeug nicht.
 Die Grenze wird beim Werkzeugaufruf erneut geprüft.
 
-Vor produktiver Freigabe den tatsächlichen lokalen Ollama-Endpunkt und
-die aktive Modell-/Agentenbindung überprüfen. Eine Agenten-ID allein
-beweist keine Netzwerklokalität. Die bestehenden Pipeline-Bindungen für
-Gesprächsaufzeichnung und lokale Briefings bleiben unverändert.
+Alle Assist-Pipelines, die den lokalen NABU-Agenten verwenden, müssen in
+der bestehenden Pipeline-Allowlist stehen und als Sprachdienste entweder
+keinen Provider oder `stt.faster_whisper` und `tts.piper` verwenden. TTS
+muss außerdem in briefing_tts_engines zugelassen sein. Erkannte registrierte
+Assist-Satellitengeräte erhalten das persönliche Werkzeug nicht. Dies ist
+eine systemseitige Prüfung der vorhandenen Pipeline- und Geräteidentität,
+keine zweite Pipeline. Die tatsächlichen lokalen Endpunkte von Ollama
+und Wyoming sowie die aktive Modellbindung vor der produktiven Freigabe
+überprüfen; Namen allein beweisen keine Netzwerklokalität. Die Prüfung
+verhindert Gedächtniszugriff über unzulässige Routen, nicht die allgemeine
+Audioverarbeitung einer anderweitig konfigurierten HA-Pipeline.
 
-Der Modellprompt untersagt eine Weitergabe persönlicher Inhalte an
-Websuche oder externe KI ohne ausdrücklichen Benutzerwunsch. Das ist eine
-Verhaltensvorgabe, keine deterministische Informationsflussgarantie:
-Die vorhandenen Web- und ChatGPT-Werkzeuge bleiben verfügbar. Ihr
-tatsächlicher Datenfluss und die lokale Modellantwort müssen vor
-produktiver Freigabe geprüft werden. HA-Administratorzugriff,
+Die bereits vorhandene HA-Gesprächshistorie (ChatLog) begrenzt die
+Werkzeugketten: Nach einem externen NABU-Werkzeugresultat sind persönliche
+Gedächtniszugriffe in diesem Kontext nicht erlaubt. Enthält der Kontext
+eine tatsächlich abgerufene oder gespeicherte Erinnerung, verweigern die
+registrierten Websuch-, Weblese-, Browser-, ChatGPT-, Wetter- und
+Musikwerkzeuge ihren Aufruf vor Providerzugriff oder Seiteneffekt.
+Auch ein späterer Dialogbeitrag desselben erhaltenen ChatLogs ändert
+diese Grenze nicht. Eine unabhängige neue Unterhaltung kann die normalen
+Werkzeuge wieder verwenden; kein gesonderter Assistent nötig. Der
+Modellprompt erklärt die Grenze, aber die Prüfung erfolgt im Code.
+
+Das ist bewusst keine allgemeine Informationsflussgarantie für beliebige
+HA-Plugins, native Aktionen, Agentenwechsel oder vom Nutzer selbst
+eingegebene Daten. Keine zusätzlichen Kontextregister oder persistente
+Taint-Datenbank. HA-Administratorzugriff,
 Pipeline-Debugdaten, lokaler TTS-Cache und Backups sind separate
 Vertrauens- und Löschgrenzen. Normale Gedächtnisdialoge können entsprechend
 der bestehenden Konfiguration in der Gesprächshistorie erscheinen.
@@ -57,9 +73,9 @@ Gesprächsbeiträge oder Sicherungen, in denen sein Inhalt vorkommt.
 Alle drei Dienste verwenden ausschließlich die durch HA authentifizierte
 und für NABU explizit freigegebene Kontoidentität.
 
-- `nabu_web.personal_memory_put`: topic, value, expected_version; optional kind
+- `nabu_web.personal_memory_put`: topic, value, expected_version
   (null beim erstmaligen Anlegen, sonst die zuletzt gelesene Version);
-  optional source_turn_id eines abgeschlossenen eigenen Gesprächsbeitrags.
+  optional kind und source_turn_id eines abgeschlossenen eigenen Gesprächsbeitrags.
   Wird dieser Parameter bei einer Korrektur nicht mitgegeben, bleibt der
   vorhandene Quellenbezug erhalten. Explizites null löst die Verknüpfung.
   kind bleibt bei Korrekturen ohne Angabe unverändert (beim Anlegen Standard note).
@@ -84,7 +100,13 @@ nach Commonthing.
 Der echte isolierte HA-Neustarttest belegt die Registrierung des
 Werkzeugs mit tatsächlichen HA-Kontextobjekten, zugelassene und
 abgewiesene Agenten/Konten, Ausführungsprüfung, Konfliktabwehr,
-Korrektur, Suche, Löschung und Persistenz. Er verwendet synthetische
+Korrektur, Suche, Löschung und Persistenz. Zusätzlich prüft er
+nicht zugelassene Sprachrouten sowie tatsächliche HA-ChatLog-Objekte:
+synthetisch eingeschleuste externe Anweisungen können Erinnerungen
+weder lesen noch ändern, und die sechs registrierten externen Werkzeuge
+erreichen nach einem Erinnerungsresultat nicht ihren Provider.
+Eine frische Unterhaltung bleibt für gewöhnliche externe Anfragen
+verfügbar. Er verwendet synthetische
 Daten und keinen produktiven Modellaufruf oder Mikrofonpfad. Die
 natürliche Modellwahl des Werkzeugs, lokale Audioverarbeitung und
 autorisierte produktive Sprachabnahme sind getrennt nachzuweisen.
