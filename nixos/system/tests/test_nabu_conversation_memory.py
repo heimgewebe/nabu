@@ -118,6 +118,67 @@ class ConversationMemoryTest(unittest.TestCase):
         self.assertFalse(self.put(pipeline_id="nabu", processed_locally=True))
         self.assertIs(next(row for row in self.read() if row["turn_id"] == "turn-1")["processed_locally"], True)
 
+    def save(self, **kw):
+        args = dict(owner="owner-A", topic="Lernen", value="Schaubilder", kind="preference",
+                    expected_version=None)
+        args.update(kw)
+        return self.store.save_memory(**args)
+
+    def test_personal_memory_reopen_correction_and_stale_version(self):
+        row = self.save()
+        self.assertEqual(row["provenance"], "owner_assertion")
+        self.store = memory.ConversationMemory(self.path)
+        self.assertEqual(self.store.get_memory(owner="owner-A", topic="  LERNEN "), row)
+        self.assertIsNone(self.save(value="unwanted overwrite"))
+        new = self.save(value="Beispiele", expected_version=row["version"])
+        self.assertNotEqual(new["version"], row["version"])
+        self.assertIsNone(self.save(value="stale", expected_version=row["version"]))
+        self.assertFalse(self.store.delete_memory(owner="owner-A", topic="Lernen",
+                                                  expected_version=row["version"]))
+        self.assertTrue(self.store.delete_memory(owner="owner-A", topic="Lernen",
+                                                 expected_version=new["version"]))
+        self.assertIsNone(self.store.get_memory(owner="owner-A", topic="Lernen"))
+        self.assertNotEqual(self.save()["version"], new["version"])
+
+    def test_personal_memory_owner_isolation_and_source_cascade(self):
+        self.put()
+        row = self.save(source_turn_id="turn-1")
+        with self.assertRaises(ValueError):
+            self.save(owner="owner-B", source_turn_id="turn-1")
+        other = self.save(owner="owner-B", value="Andere Aussage")
+        self.assertEqual(self.store.get_memory(owner="owner-B", topic="Lernen"), other)
+        self.assertFalse(self.store.delete_memory(owner="owner-B", topic="Lernen",
+                                                  expected_version=row["version"]))
+        self.assertEqual(self.store.search_memories(owner="owner-B", text="Schaubilder"), [])
+        self.assertTrue(self.store.delete_turn(owner="owner-A", turn_id="turn-1"))
+        self.assertIsNone(self.store.get_memory(owner="owner-A", topic="Lernen"))
+        self.assertEqual(self.store.get_memory(owner="owner-B", topic="Lernen"), other)
+        self.put(turn_id="failed", status="failed", response_text=None)
+        with self.assertRaises(ValueError):
+            self.save(source_turn_id="failed")
+
+    def test_source_deletion_after_software_rollback(self):
+        self.put()
+        self.save(source_turn_id="turn-1")
+        # Previous release used SQLite without enabling foreign keys.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 0)
+            db.execute("DELETE FROM turns WHERE owner=? AND turn_id=?", ("owner-A", "turn-1"))
+        self.assertIsNone(self.store.get_memory(owner="owner-A", topic="Lernen"))
+
+    def test_personal_memory_unicode_literal_search_and_bounds(self):
+        self.save(topic="  Café   Lernen  ", value="100% _ Straße")
+        self.assertEqual(len(self.store.search_memories(owner="owner-A", text="CAFE\u0301")), 1)
+        self.assertEqual(len(self.store.search_memories(owner="owner-A", text="STRASSE")), 1)
+        self.assertEqual(len(self.store.search_memories(owner="owner-A", text="% _")), 1)
+        self.assertEqual(self.store.search_memories(owner="owner-A", text="' OR 1=1 --"), [])
+        for bad in (dict(topic=" "), dict(value=""), dict(value="x"*1601),
+                    dict(kind=[]), dict(kind="fact"), dict(expected_version="stale")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.save(**bad)
+        with self.assertRaises(ValueError):
+            self.store.search_memories(owner="owner-A", limit=True)
+
     def test_private_storage_and_symlink(self):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         symlink = self.path.with_name("link.sqlite3")
