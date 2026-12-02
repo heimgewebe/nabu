@@ -484,11 +484,23 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
                 ("Korrigiere privat zu Lernen, dass Beispiele helfen.", ("correct", "Lernen", "Beispiele helfen.")),
                 ("Was  weisst du privat über Lernen?", ("recall", "Lernen", None)),
                 ("Merke dir privat", ("invalid", "", None)),
+                ("Merke die privat zu Lernmethoden, dass Schaubilder helfen.", ("remember", "Lernmethoden", "Schaubilder helfen.")),
+                ("Merke privat zu Lernmethoden, dass Schaubilder helfen.", ("remember", "Lernmethoden", "Schaubilder helfen.")),
+                ("Korrigiere privat zum Thema Lernmethoden, das Beispiele helfen.", ("correct", "Lernmethoden", "Beispiele helfen.")),
+                ("Merke, die privat zum Thema Lernen, das Bilder helfen.", ("remember", "Lernen", "Bilder helfen.")),
+                ("Merke, die privat zum Thema Lernmethoden das Bilder helfen.", ("invalid", "", None)),
+                ("Korrigiere privat-zulern Methoden, dass Beispiele helfen.", ("invalid", "", None)),
+                ("Merke, die nicht privat zum Thema Lernen, das Bilder helfen.", None),
+                ("Merke die Bilder privat.", None),
+                ("Was weißt du über Lernmethoden?", None),
                 ("Merke dir nicht privat zu Lernen, dass Bilder helfen.", None)):
             self.assertEqual(memory._private_memory_command(text), expected)
         policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), semantic_memory=True)
         capture = memory.AssistCapture(policy)
-        for text in ("Merke dir privat zu Lernen, dass Bilder helfen.", "Was weißt du privat über Lernen?"):
+        for text in ("Merke dir privat zu Lernen, dass Bilder helfen.", "Was weißt du privat über Lernen?",
+                     "Merke die privat zu Lernen, dass Bilder helfen.",
+                     "Merke, die privat zum Thema Lernen das Bilder helfen.",
+                     "Korrigiere privat-zulern Methoden, dass Beispiele helfen."):
             start = {**START, "intent_input": text}
             for kind, data in (("intent-start", start), ("intent-end", END)):
                 self.assertIsNone(capture.observe(owner="alice", pipeline="nabu", run_id="run",

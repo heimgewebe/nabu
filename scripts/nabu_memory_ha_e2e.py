@@ -205,13 +205,19 @@ async def main():
                 await assert_unchanged(row)
                 print('PASS real authenticated history isolation, native private recall, no recapture', flush=True)
                 assert await personal() == []
-                assert 'Privat gespeichert' in await say(tokens[0], 'Merke dir privat zu Lernen, dass Bilder helfen.')
+                # Actual synthetic local ASR substitutions, not approximate topic matching.
+                for malformed in ('Merke, die privat zum Thema Lernen das Bilder helfen.',
+                                  'Korrigiere privat-zulern Methoden, dass Beispiele helfen.'):
+                    assert 'gültigen privaten Merkeintrag' in await say(tokens[0], malformed)
+                    assert await personal() == []
+                    await assert_unchanged(row)
+                assert 'Privat gespeichert' in await say(tokens[0], 'Merke die privat zu Lernen, dass Bilder helfen.')
                 remembered = await personal()
                 assert len(remembered) == 1 and remembered[0]['value'] == 'Bilder helfen.'
                 first = remembered[0]
                 assert 'schon einen Eintrag' in await say(tokens[0], 'Merke dir privat zu Lernen, dass FALSCH.')
                 await assert_personal(remembered)
-                assert 'Privat korrigiert' in await say(tokens[0], 'Korrigiere privat zu Lernen, dass Beispiele helfen.')
+                assert 'Privat korrigiert' in await say(tokens[0], 'Korrigiere privat zum Thema Lernen, das Beispiele helfen.')
                 corrected = await personal()
                 assert len(corrected) == 1 and corrected[0]['value'] == 'Beispiele helfen.'
                 assert corrected[0]['version'] != first['version']

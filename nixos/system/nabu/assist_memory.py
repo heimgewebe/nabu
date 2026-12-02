@@ -55,11 +55,21 @@ def _private_memory_command(text):
     if not isinstance(text, str):
         return None
     text = " ".join(text.split())
-    if not re.match(r"^(merke dir privat|korrigiere privat|was wei(?:ß|ss)t du privat)\b", text, re.IGNORECASE):
+    # Local German ASR can transcribe "dir" as "die", sometimes with a
+    # comma. Reserve these explicit prefixes too, even when malformed.
+    # Do not fuzzy-match topic identities or consume negated commands.
+    remember = r"merke(?:,? (?:dir|die))? privat"
+    write_prefix = rf"(?:{remember}|korrigiere privat)"
+    if not re.match(rf"^(?:{write_prefix}|was wei(?:ß|ss)t du privat)\b", text, re.IGNORECASE):
         return None
     if len(text) > 2000:
         return ("invalid", "", None)
-    match = re.fullmatch(r"(merke dir privat|korrigiere privat) zu (.+?),? dass (.+)", text, re.IGNORECASE)
+    # "das" and "dass" are acoustically identical. Accept "das" only
+    # with a comma delimiter, rather than guessing an ambiguous topic.
+    match = re.fullmatch(
+        rf"({write_prefix}) (?:zum thema|zu) (.+?)(?:, (?:dass|das)| dass) (.+)",
+        text, re.IGNORECASE,
+    )
     if match:
         operation = "remember" if match[1].casefold().startswith("merke") else "correct"
         return (operation, match[2].strip().rstrip(","), match[3].strip())

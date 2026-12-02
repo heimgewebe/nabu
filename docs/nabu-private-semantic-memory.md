@@ -8,9 +8,31 @@ freigegebener lokaler TTS-Pfad erforderlich.
 
 ## Explizite Befehle
 
-- Merke dir privat zu Lernmethoden, dass Schaubilder helfen.
+- Merke privat zu Lernmethoden, dass Schaubilder helfen.
 - Was weißt du privat über Lernmethoden?
-- Korrigiere privat zu Lernmethoden, dass Beispiele helfen.
+- Korrigiere privat zum Thema Lernmethoden, dass Beispiele helfen.
+
+Die kürzere Merk-Formulierung und „zum Thema“ beim Korrigieren waren im
+ersten lokalen synthetischen Piper-/ASR-Vergleich verständlicher. Wiederholte
+Messungen zeigen jedoch weitere Präfix- und Themenfehler.
+Die bisherigen Formulierungen bleiben möglich. Der Parser reserviert auch
+die beobachtete ASR-Verwechslung „Merke die privat“ (mit optionalem Komma)
+und akzeptiert das Homophon „das“ nur bei eindeutigem Kommatrenner.
+Erkannte, aber mehrdeutige oder fehlerhaft getrennte Privatbefehle werden
+lokal abgewiesen, ohne eine Themenidentität zu erraten. Eine ASR-Äußerung,
+bei der das explizite Privatpräfix vollständig verloren geht, kann weiterhin
+als gewöhnliche Anfrage behandelt werden; keine allgemeine
+Vertraulichkeitsklassifikation.
+
+**Freigabegrenze:** Die synthetische Wiederholungsmessung ergab 21/27
+exakte bzw. sicher abgewiesene Parserergebnisse. Ein Privatpräfix kann
+durch ASR vollständig unkenntlich werden, Themen können falsch
+transkribiert werden. Bis zu einem explizit gewählten, tatsächlich
+isolierten privaten Sprachmodus keine produktive semantische
+Sprachfreigabe. Authentifizierte Textdienste bleiben die präzisere
+Schnittstelle. Ein eigener HA-Conversation-Agent allein genügt nicht:
+HA 2026.11.2 kann Satztrigger bereits vor dem Agenten ausführen.
+
 
 Ein Merk-Befehl überschreibt keine bestehende Erinnerung. Eine ausdrückliche
 Korrektur aktualisiert den zuvor gelesenen Versionsstand; konkurrierende
