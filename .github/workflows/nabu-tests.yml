@@ -10,7 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,3 +21,11 @@ jobs:
       - run: python3 -m pip install -r requirements.txt
       - run: node --version
       - run: python3 -m unittest discover -s nixos/system/tests -p 'test_nabu*.py'
+
+      - name: Authenticated HA memory and restart regression
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m --env HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/source:ro" --entrypoint python \
+            ghcr.io/home-assistant/home-assistant@sha256:493a07e8f6530fc640223f4a0a5248f20a61ca2f718bb1d31efbf08a2c5ea28f \
+            -B /source/scripts/nabu_memory_ha_e2e.py
