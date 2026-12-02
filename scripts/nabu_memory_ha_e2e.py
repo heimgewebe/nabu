@@ -90,6 +90,32 @@ async def main():
                         if status != 200:
                             return (status, None)
                         return (status, (await resp.json()).get('service_response'))
+                async def denied_service(name, data):
+                    # REST's HA service adapter can report HomeAssistantError as
+                    # HTTP 500. The authenticated WebSocket service interface
+                    # exposes the domain error, unlike a generic server failure.
+                    async with session.ws_connect(base + '/api/websocket') as ws:
+                        assert (await ws.receive_json())['type'] == 'auth_required'
+                        await ws.send_json({'type': 'auth', 'access_token': tokens[1]})
+                        assert (await ws.receive_json())['type'] == 'auth_ok'
+                        await ws.send_json({'id': 1, 'type': 'call_service',
+                                            'domain': 'nabu_web', 'service': name,
+                                            'service_data': data, 'return_response': True})
+                        result = await ws.receive_json()
+                        assert result['type'] == 'result' and result['id'] == 1
+                        assert result['success'] is False
+                        assert result['error']['code'] == 'home_assistant_error', result['error']['code']
+                        assert result['error']['message'] == 'NABU memory: authenticated, enabled owner required'
+                    status, response = await service(tokens[1], name, data)
+                    assert status == 500 and response is None, status
+
+                async def assert_unchanged(expected):
+                    # HA tracks the async capture tasks and their executor jobs.
+                    # Drain them before checking absence of extra writes.
+                    await hass.async_block_till_done()
+                    status, result = await service(tokens[0], 'conversation_history', payload)
+                    assert status == 200 and result['turns'] == [expected]
+
                 query = 'What time is it?'
                 if phase == 'readback':
                     status, h = await service(tokens[0], 'conversation_history', payload)
@@ -98,14 +124,15 @@ async def main():
                     assert row['input_text'] == query and row['response_text'] and (row['status'] == 'completed')
                     recall = await run(tokens[0], 'Briefe mich über die letzten beiden Tage')
                     assert query in recall['intent_output']['response']['speech']['plain']['speech']
-                    status, _ = await service(tokens[1], 'conversation_history', payload)
-                    assert status != 200
-                    status, _ = await service(tokens[1], 'delete_conversation_turn', {'turn_id': row['turn_id']})
-                    assert status != 200
-                    status, _ = await service(tokens[0], 'delete_conversation_turn', {'turn_id': row['turn_id']})
-                    assert status == 200
-                    _, empty = await service(tokens[0], 'conversation_history', payload)
-                    assert not empty['turns']
+                    await assert_unchanged(row)
+                    await denied_service('conversation_history', payload)
+                    await assert_unchanged(row)
+                    await denied_service('delete_conversation_turn', {'turn_id': row['turn_id']})
+                    await assert_unchanged(row)
+                    status, deleted = await service(tokens[0], 'delete_conversation_turn', {'turn_id': row['turn_id']})
+                    assert status == 200 and deleted['deleted'] is True
+                    status, empty = await service(tokens[0], 'conversation_history', payload)
+                    assert status == 200 and not empty['turns']
                     print(json.dumps({'status': 'PASS', 'ha_version': __version__, 'independent_process_restart': 'pass', 'persistent_authenticated_history': 'pass', 'private_recall_after_restart': 'pass', 'cross_account_after_restart': 'pass', 'owner_delete_after_restart': 'pass', 'synthetic_only': True}), flush=True)
                     return
                 intent = await run(tokens[0], query)
@@ -121,20 +148,19 @@ async def main():
                 row = h['turns'][0]
                 assert row['input_text'] == query and row['response_text'] == speech and (row['status'] == 'completed')
                 print('PASS real authenticated native intent and correlated persistence', flush=True)
-                status, other = await service(tokens[1], 'conversation_history', payload)
-                assert status != 200 and other is None
+                await denied_service('conversation_history', payload)
+                await assert_unchanged(row)
                 status, brief = await service(tokens[0], 'conversation_briefing', {'days': 2})
                 assert status == 200 and brief['total_turns'] == 1 and brief['private_recall_active']
                 phrase = 'Briefe mich über die letzten beiden Tage'
                 recalled = await run(tokens[0], phrase)
                 recalled_speech = recalled['intent_output']['response']['speech']['plain']['speech']
                 assert query in recalled_speech
-                await asyncio.sleep(0.5)
-                _, h2 = await service(tokens[0], 'conversation_history', payload)
-                assert len(h2['turns']) == 1
+                await assert_unchanged(row)
                 denied = await run(tokens[1], phrase)
                 denied_speech = denied['intent_output']['response']['speech']['plain']['speech']
                 assert query not in denied_speech and speech not in denied_speech
+                await assert_unchanged(row)
                 print('PASS real authenticated history isolation, native private recall, no recapture', flush=True)
                 print('PASS phase write; preserve synthetic row for independent restart', flush=True)
         finally:
