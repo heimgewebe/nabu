@@ -1,0 +1,160 @@
+"""Real HA 2026.11.2 authenticated text/REST and restart regression.
+
+Run in a disposable network-isolated container, with only read-only source
+and a private temporary directory. Never mount the live HA config.
+Native HA conversation engine, not Ollama or physical audio.
+"""
+import asyncio, json, os, shutil, tempfile, pathlib, logging, sys
+from contextlib import nullcontext
+import subprocess
+from datetime import datetime, timezone, timedelta
+from aiohttp import ClientSession, ClientTimeout
+from homeassistant import bootstrap, core, loader
+from homeassistant.setup import async_setup_component
+from homeassistant.components.assist_pipeline.pipeline import async_get_pipelines
+from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.const import __version__
+logging.basicConfig(level=logging.WARNING)
+
+async def main():
+    with nullcontext(sys.argv[2]) as tmp:
+        phase = sys.argv[1]
+        p = pathlib.Path(tmp).resolve()
+        assert phase in ('write', 'readback')
+        assert p.name == 'config' and p.parent.name.startswith('nabu-restart-e2e-')
+        assert (p.parent / 'synthetic-only').is_file() and p.is_relative_to(pathlib.Path('/tmp').resolve())
+        if phase == 'write':
+            (p / 'custom_components').mkdir()
+            shutil.copytree(pathlib.Path(__file__).resolve().parents[1] / 'nixos/system/nabu', p / 'custom_components/nabu_web')
+            (p / 'configuration.yaml').write_text('{}\n')
+        hass = core.HomeAssistant(tmp)
+        loader.async_setup(hass)
+        hass.config.skip_pip = True
+        config = {'homeassistant': {'name': 'Synthetic NABU test', 'latitude': 0, 'longitude': 0, 'elevation': 0, 'unit_system': 'metric', 'time_zone': 'Europe/Berlin', 'country': 'DE', 'language': 'en'}, 'http': {'server_host': '127.0.0.1', 'server_port': 18123}, 'api': {}, 'websocket_api': {}, 'conversation': {}, 'assist_pipeline': {}}
+        print('phase bootstrap', flush=True)
+        try:
+            assert await bootstrap.async_from_config_dict(config, hass) is not None, 'HA bootstrap'
+            print('phase users', flush=True)
+            if phase == 'write':
+                a = await hass.auth.async_create_user('Synthetic A', group_ids=[GROUP_ID_ADMIN])
+                b = await hass.auth.async_create_user('Synthetic B', group_ids=[GROUP_ID_ADMIN])
+            else:
+                users = {u.name: u for u in await hass.auth.async_get_users()}
+                a, b = (users['Synthetic A'], users['Synthetic B'])
+            tokens = []
+            for user in [a, b]:
+                refresh = await hass.auth.async_create_refresh_token(user, client_id='http://127.0.0.1:18123/')
+                tokens.append(hass.auth.async_create_access_token(refresh))
+            print('phase pipelines', flush=True)
+            pipes = async_get_pipelines(hass)
+            assert pipes, 'no pipeline'
+            pipe = pipes[0]
+            print('pipeline engine', pipe.conversation_engine, flush=True)
+            assert await async_setup_component(hass, 'nabu_web', {'nabu_web': {'memory': {'owners': [a.id], 'pipelines': [pipe.id], 'native_briefings': True}}})
+            await hass.async_start()
+            await hass.async_block_till_done()
+            print('phase authenticated client', flush=True)
+            base = 'http://127.0.0.1:18123'
+            async with ClientSession(timeout=ClientTimeout(total=35), trust_env=False) as session:
+
+                async def run(token, query):
+                    async with session.ws_connect(base + '/api/websocket') as ws:
+                        assert (await ws.receive_json())['type'] == 'auth_required'
+                        await ws.send_json({'type': 'auth', 'access_token': token})
+                        assert (await ws.receive_json())['type'] == 'auth_ok'
+                        await ws.send_json({'id': 1, 'type': 'assist_pipeline/run', 'start_stage': 'intent', 'end_stage': 'intent', 'pipeline': pipe.id, 'input': {'text': query}, 'timeout': 15})
+                        events = []
+                        for _ in range(25):
+                            m = await asyncio.wait_for(ws.receive_json(), 20)
+                            if m.get('type') == 'result' and (not m.get('success')):
+                                raise AssertionError('pipeline result error ' + str(m.get('error', {}).get('code')))
+                            if m.get('type') == 'event':
+                                ev = m['event']
+                                events.append(ev)
+                                if ev.get('type') == 'error':
+                                    raise AssertionError('pipeline event error ' + str(ev.get('data', {}).get('code')))
+                                if ev.get('type') == 'run-end':
+                                    break
+                        assert events[-1]['type'] == 'run-end'
+                        intent = next((e['data'] for e in events if e['type'] == 'intent-end'))
+                        return intent
+
+                def headers(token):
+                    return {'Authorization': 'Bearer ' + token}
+                now = datetime.now(timezone.utc)
+                payload = {'start': (now - timedelta(minutes=2)).isoformat(), 'end': (now + timedelta(minutes=5)).isoformat()}
+
+                async def service(token, name, data):
+                    async with session.post(base + '/api/services/nabu_web/' + name + '?return_response', headers=headers(token), json=data) as resp:
+                        status = resp.status
+                        if status != 200:
+                            return (status, None)
+                        return (status, (await resp.json()).get('service_response'))
+                query = 'What time is it?'
+                if phase == 'readback':
+                    status, h = await service(tokens[0], 'conversation_history', payload)
+                    assert status == 200 and h['capture_active'] is True and (len(h['turns']) == 1)
+                    row = h['turns'][0]
+                    assert row['input_text'] == query and row['response_text'] and (row['status'] == 'completed')
+                    recall = await run(tokens[0], 'Briefe mich über die letzten beiden Tage')
+                    assert query in recall['intent_output']['response']['speech']['plain']['speech']
+                    status, _ = await service(tokens[1], 'conversation_history', payload)
+                    assert status != 200
+                    status, _ = await service(tokens[1], 'delete_conversation_turn', {'turn_id': row['turn_id']})
+                    assert status != 200
+                    status, _ = await service(tokens[0], 'delete_conversation_turn', {'turn_id': row['turn_id']})
+                    assert status == 200
+                    _, empty = await service(tokens[0], 'conversation_history', payload)
+                    assert not empty['turns']
+                    print(json.dumps({'status': 'PASS', 'ha_version': __version__, 'independent_process_restart': 'pass', 'persistent_authenticated_history': 'pass', 'private_recall_after_restart': 'pass', 'cross_account_after_restart': 'pass', 'owner_delete_after_restart': 'pass', 'synthetic_only': True}), flush=True)
+                    return
+                intent = await run(tokens[0], query)
+                speech = intent['intent_output']['response']['speech']['plain']['speech']
+                assert speech, 'empty native answer'
+                for _ in range(20):
+                    status, h = await service(tokens[0], 'conversation_history', payload)
+                    assert status == 200 and h is not None
+                    if len(h['turns']) == 1:
+                        break
+                    await asyncio.sleep(0.2)
+                assert h['capture_active'] is True and len(h['turns']) == 1
+                row = h['turns'][0]
+                assert row['input_text'] == query and row['response_text'] == speech and (row['status'] == 'completed')
+                print('PASS real authenticated native intent and correlated persistence', flush=True)
+                status, other = await service(tokens[1], 'conversation_history', payload)
+                assert status != 200 and other is None
+                status, brief = await service(tokens[0], 'conversation_briefing', {'days': 2})
+                assert status == 200 and brief['total_turns'] == 1 and brief['private_recall_active']
+                phrase = 'Briefe mich über die letzten beiden Tage'
+                recalled = await run(tokens[0], phrase)
+                recalled_speech = recalled['intent_output']['response']['speech']['plain']['speech']
+                assert query in recalled_speech
+                await asyncio.sleep(0.5)
+                _, h2 = await service(tokens[0], 'conversation_history', payload)
+                assert len(h2['turns']) == 1
+                denied = await run(tokens[1], phrase)
+                denied_speech = denied['intent_output']['response']['speech']['plain']['speech']
+                assert query not in denied_speech and speech not in denied_speech
+                print('PASS real authenticated history isolation, native private recall, no recapture', flush=True)
+                print('PASS phase write; preserve synthetic row for independent restart', flush=True)
+        finally:
+            await hass.async_stop(force=True)
+
+def run_isolated_restart():
+    assert __debug__, 'regression assertions must be enabled'
+    with tempfile.TemporaryDirectory(prefix='nabu-restart-e2e-', dir='/tmp') as tmp:
+        p = pathlib.Path(tmp)
+        (p / 'synthetic-only').touch(mode=384)
+        root = p / 'config'
+        root.mkdir(mode=448)
+        for phase in ('write', 'readback'):
+            print('PROCESS PHASE', phase, flush=True)
+            subprocess.run([sys.executable, '-B', str(pathlib.Path(__file__).resolve()), phase, str(root)], check=True, timeout=100)
+        print('PASS two distinct HA processes, one private synthetic store', flush=True)
+if __name__ == '__main__':
+    if len(sys.argv) == 1:
+        run_isolated_restart()
+    elif len(sys.argv) == 3:
+        asyncio.run(main())
+    else:
+        raise SystemExit('invalid synthetic test invocation')

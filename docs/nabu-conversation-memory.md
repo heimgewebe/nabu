@@ -155,3 +155,16 @@ nicht beliebige direkte `conversation.process`- oder externe Chat-Aufrufe.
 Die asynchrone Erfassung ist begrenzt; ein Prozessabbruch vor dem
 persistierenden Executor-Job kann einen Turn verlieren. Überlast oder
 Speicherfehler werden ohne Gesprächsinhalte protokolliert.
+
+
+## Authentifizierter Ende-zu-Ende-Regressionsnachweis
+
+Die reguläre CI startet zwei getrennte HA-Prozesse derselben gepinnten HA-Version
+2026.11.2 in einem netzisolierten Container. Sie verwenden ausschließlich zwei
+synthetische Konten und ein temporäres privates Datenverzeichnis. Der Test
+`scripts/nabu_memory_ha_e2e.py` prüft echte WebSocket-Intent-Dialoge, den
+authentifizierten REST-Historienabruf, private Briefings ohne erneute Speicherung,
+Kontentrennung, den Wiederabruf nach einem Prozessneustart und Löschung durch
+den Eigentümer. Er ergänzt den Ereignisklassen-Smoke, ersetzt aber weder den
+produktiven lokalen LLM-Pfad noch die tatsächliche Mikrofon-/TTS-Abnahme.
+Keine produktiven Konfigurationsverzeichnisse oder Zugangsdaten einbinden.
