@@ -237,6 +237,40 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.query("alice"))["turns"], [])
         self.assertEqual(len((await self.query("bob"))["turns"]), 1)
 
+    async def test_semantic_services_explicit_opt_in_and_owner_scope(self):
+        self.assertTrue(await self.setup_bridge(semantic_memory=True))
+        async def service(name, caller, **data):
+            call = types.SimpleNamespace(context=types.SimpleNamespace(user_id=caller), data=data)
+            return await self.services[name](call)
+        args = dict(topic="Lernen", value="Schaubilder", kind="preference", expected_version=None)
+        put = "personal_memory_put"
+        search = "personal_memory_search"
+        delete = "personal_memory_delete"
+        result = await service(put, "alice", **args)
+        self.assertTrue(result["saved"])
+        row = result["memory"]
+        self.assertFalse((await service(put, "alice", **args))["saved"])
+        self.assertEqual((await service(search, "alice"))["memories"], [row])
+        self.assertEqual((await service(search, "bob"))["memories"], [])
+        self.assertFalse((await service(delete, "bob", topic="Lernen",
+                                        expected_version=row["version"]))["deleted"])
+        for caller in (None, "guest"):
+            with self.assertRaises(self.error):
+                await service(search, caller)
+        with self.assertRaises(self.error):
+            await service(put, "alice", **args, owner="bob")
+        new = (await service(put, "alice", **{**args, "value": "Beispiele",
+                 "expected_version": row["version"]}))["memory"]
+        self.assertFalse((await service(delete, "alice", topic="Lernen",
+                                        expected_version=row["version"]))["deleted"])
+        self.assertTrue((await service(delete, "alice", topic="Lernen",
+                                       expected_version=new["version"]))["deleted"])
+        self.assertEqual((await service(search, "alice"))["memories"], [])
+
+    async def test_semantic_services_absent_by_default(self):
+        self.assertTrue(await self.setup_bridge())
+        self.assertNotIn("personal_memory_put", self.services)
+
     async def test_version_mismatch_leaves_original_pipeline_untouched(self):
         self.assertFalse(await self.setup_bridge("future-version"))
         self.event("alice", "run-a", "intent-start", START)
@@ -404,9 +438,10 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
             "homeassistant.helpers.intent": types.SimpleNamespace(IntentResponse=Response),
         }
         policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), True,
-                                      frozenset({"tts.piper"}))
+                                      frozenset({"tts.piper"}), True)
+        semantic = AsyncMock(return_value="SEMANTIC-ALICE")
         with patch.dict(sys.modules, modules):
-            self.assertTrue(memory.install_private_recall(hass, policy, build))
+            self.assertTrue(memory.install_private_recall(hass, policy, build, semantic))
             self.assertFalse(memory.install_private_recall(hass, policy, build))
         async def invoke(owner="alice", pipeline="nabu", satellite=None, end="intent",
                          engine="tts.piper", text="Privates Gesprächsbriefing"):
@@ -434,6 +469,31 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1][1]["intent_output"]["response"]["speech"]["plain"]["speech"], "PRIVATE-ALICE")
         self.assertEqual(await invoke(text="normale Frage"), ("ordinary response", False))
         self.assertEqual(delegated, ["normale Frage"])
+        text = "Was weißt du privat über Lernen?"
+        self.assertEqual(await invoke(text=text), ("SEMANTIC-ALICE", False))
+        semantic.assert_awaited_once_with("alice", ("recall", "Lernen", None))
+        for changes in ({"owner": "bob"}, {"satellite": "shared"},
+                        {"end": "tts", "engine": "tts.cloud"}, {"pipeline": "other"}):
+            self.assertNotIn("SEMANTIC", (await invoke(text=text, **changes))[0])
+        self.assertEqual(semantic.await_count, 1)
+        self.assertEqual(delegated, ["normale Frage"])
+
+    def test_private_command_grammar_and_capture(self):
+        for text, expected in (
+                ("Merke dir privat zu Lernen, dass Bilder helfen.", ("remember", "Lernen", "Bilder helfen.")),
+                ("Korrigiere privat zu Lernen, dass Beispiele helfen.", ("correct", "Lernen", "Beispiele helfen.")),
+                ("Was  weisst du privat über Lernen?", ("recall", "Lernen", None)),
+                ("Merke dir privat", ("invalid", "", None)),
+                ("Merke dir nicht privat zu Lernen, dass Bilder helfen.", None)):
+            self.assertEqual(memory._private_memory_command(text), expected)
+        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), semantic_memory=True)
+        capture = memory.AssistCapture(policy)
+        for text in ("Merke dir privat zu Lernen, dass Bilder helfen.", "Was weißt du privat über Lernen?"):
+            start = {**START, "intent_input": text}
+            for kind, data in (("intent-start", start), ("intent-end", END)):
+                self.assertIsNone(capture.observe(owner="alice", pipeline="nabu", run_id="run",
+                                                  event_type=kind, data=data, timestamp=NOW.isoformat()))
+        self.assertEqual(capture.pending, {})
 
     def test_incompatible_ha_version_does_not_install_hook(self):
         with patch.dict(sys.modules, {"homeassistant.const": types.SimpleNamespace(__version__="future")}):
