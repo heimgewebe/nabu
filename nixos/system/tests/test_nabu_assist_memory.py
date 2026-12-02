@@ -401,7 +401,14 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         events = []
         session_owner = "alice"
         active_log = None
+        validations = []
+        class ValidationError(Exception):
+            pass
+
         class Processor:
+            async def async_validate(self, request):
+                validations.append(request)
+
             async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
                 delegated.append(intent_input)
                 return "ordinary response", False
@@ -427,7 +434,7 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
 
         modules = {
             "homeassistant.const": types.SimpleNamespace(__version__=memory.SUPPORTED_HA_VERSION),
-            "homeassistant.components.assist_pipeline.default_pipeline": types.SimpleNamespace(_DefaultPipelineProcessor=Processor),
+            "homeassistant.components.assist_pipeline.default_pipeline": types.SimpleNamespace(_DefaultPipelineProcessor=Processor, PipelineRunValidationError=ValidationError),
             "homeassistant.components.assist_pipeline.models": types.SimpleNamespace(
                 PipelineEvent=lambda kind, data: (kind, data),
                 PipelineEventType=types.SimpleNamespace(INTENT_START="intent-start", INTENT_END="intent-end")),
@@ -437,19 +444,54 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
             "homeassistant.helpers.chat_session": types.SimpleNamespace(async_get_chat_session=session),
             "homeassistant.helpers.intent": types.SimpleNamespace(IntentResponse=Response),
         }
-        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), True,
-                                      frozenset({"tts.piper"}), True)
+        policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu", "private"}), True,
+                                      frozenset({"tts.piper"}), True, frozenset({"private"}),
+                                      frozenset({"stt.local"}))
+        agent_ready = True
         semantic = AsyncMock(return_value="SEMANTIC-ALICE")
         with patch.dict(sys.modules, modules):
-            self.assertTrue(memory.install_private_recall(hass, policy, build, semantic))
+            self.assertTrue(memory.install_private_recall(hass, policy, build, semantic, lambda: agent_ready))
             self.assertFalse(memory.install_private_recall(hass, policy, build))
-        async def invoke(owner="alice", pipeline="nabu", satellite=None, end="intent",
-                         engine="tts.piper", text="Privates Gesprächsbriefing"):
+        async def validate(owner="alice", pipeline="private", satellite=None,
+                           start="stt", end="tts", stt="stt.local", tts="tts.piper",
+                           conversation_engine=memory.PRIVATE_AGENT, prefer_local=False):
             proc = Processor()
             proc.host = types.SimpleNamespace(
                 hass=hass, context=types.SimpleNamespace(user_id=owner), satellite_id=satellite,
+                start_stage=start, end_stage=end,
+                pipeline=types.SimpleNamespace(id=pipeline, conversation_engine=conversation_engine,
+                                               prefer_local_intents=prefer_local, stt_engine=stt, tts_engine=tts))
+            await proc.async_validate("synthetic")
+
+        await validate()
+        for changes in ({"owner": "bob"}, {"satellite": "shared"}, {"start": "wake_word"},
+                        {"start": "tts"}, {"end": "stt"}, {"stt": "stt.cloud"},
+                        {"tts": "tts.cloud"}, {"prefer_local": True},
+                        {"conversation_engine": "conversation.other"}, {"pipeline": "nabu"}):
+            with self.assertRaises(ValidationError):
+                await validate(**changes)
+        self.assertEqual(validations, ["synthetic"])
+        agent_ready = False
+        with self.assertRaises(ValidationError):
+            await validate()
+        agent_ready = True
+        await validate(pipeline="nabu", conversation_engine="conversation.home_assistant",
+                       stt="stt.ordinary")
+        self.assertEqual(validations, ["synthetic", "synthetic"])
+
+        async def invoke(owner="alice", pipeline="nabu", satellite=None, end="intent",
+                         engine="tts.piper", text="Privates Gesprächsbriefing",
+                         conversation_engine=None, prefer_local=False, prepared_agent=None):
+            proc = Processor()
+            if conversation_engine is None:
+                conversation_engine = memory.PRIVATE_AGENT if pipeline == "private" else "conversation.home_assistant"
+            proc.intent_agent = types.SimpleNamespace(id=prepared_agent or conversation_engine)
+            proc.host = types.SimpleNamespace(
+                hass=hass, context=types.SimpleNamespace(user_id=owner), satellite_id=satellite,
                 device_id=None, end_stage=end, process_event=events.append,
-                pipeline=types.SimpleNamespace(id=pipeline, tts_engine=engine, conversation_language="de"))
+                pipeline=types.SimpleNamespace(id=pipeline, tts_engine=engine, conversation_language="de",
+                                               conversation_engine=conversation_engine,
+                                               prefer_local_intents=prefer_local))
             return await proc.recognize_intent(text, "session", None)
 
         for changes in ({"owner": None}, {"owner": "bob"}, {"pipeline": "other"},
@@ -470,11 +512,23 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await invoke(text="normale Frage"), ("ordinary response", False))
         self.assertEqual(delegated, ["normale Frage"])
         text = "Was weißt du privat über Lernen?"
-        self.assertEqual(await invoke(text=text), ("SEMANTIC-ALICE", False))
+        self.assertNotIn("SEMANTIC", (await invoke(text=text))[0])
+        self.assertEqual(await invoke(text=text, pipeline="private"), ("SEMANTIC-ALICE", False))
         semantic.assert_awaited_once_with("alice", ("recall", "Lernen", None))
         for changes in ({"owner": "bob"}, {"satellite": "shared"},
                         {"end": "tts", "engine": "tts.cloud"}, {"pipeline": "other"}):
             self.assertNotIn("SEMANTIC", (await invoke(text=text, **changes))[0])
+        for changes in ({"owner": "bob"}, {"satellite": "shared"},
+                        {"end": "tts", "engine": "tts.cloud"},
+                        {"conversation_engine": "conversation.other"},
+                        {"prepared_agent": "conversation.other"},
+                        {"prefer_local": True}):
+            self.assertNotIn("SEMANTIC", (await invoke(text=text, pipeline="private", **changes))[0])
+        for unknown in ("Korridiere privat zu Obst, das FALSCH.", "Turn on all lights", "unerkannt"):
+            self.assertIn("Privater Modus", (await invoke(text=unknown, pipeline="private"))[0])
+        self.assertNotIn("SEMANTIC", (await invoke(text=text, conversation_engine=memory.PRIVATE_AGENT))[0])
+        agent_ready = False
+        self.assertNotIn("SEMANTIC", (await invoke(text=text, pipeline="private"))[0])
         self.assertEqual(semantic.await_count, 1)
         self.assertEqual(delegated, ["normale Frage"])
 
@@ -505,6 +559,23 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
             for kind, data in (("intent-start", start), ("intent-end", END)):
                 self.assertIsNone(capture.observe(owner="alice", pipeline="nabu", run_id="run",
                                                   event_type=kind, data=data, timestamp=NOW.isoformat()))
+        self.assertEqual(capture.pending, {})
+
+    def test_private_pipeline_excludes_all_capture(self):
+        for config in (
+            {"owners": ["alice"], "pipelines": ["nabu"], "private_pipelines": ["nabu"]},
+            {"owners": ["alice"], "pipelines": ["nabu"], "semantic_memory": True, "private_pipelines": ["other"]},
+            {"owners": ["alice"], "pipelines": ["nabu"], "semantic_memory": True, "private_pipelines": "nabu"},
+        ):
+            with self.assertRaises(ValueError):
+                memory.CapturePolicy.from_config(config)
+        policy = memory.CapturePolicy.from_config({"owners": ["alice"], "pipelines": ["nabu", "private"],
+                                                    "semantic_memory": True, "private_pipelines": ["private"]})
+        capture = memory.AssistCapture(policy)
+        for pipeline, data in (("private", START), ("nabu", {**START, "engine": "nabu_private_recall"})):
+            for kind, body in (("intent-start", data), ("intent-end", END)):
+                self.assertIsNone(capture.observe(owner="alice", pipeline=pipeline, run_id="run",
+                                                  event_type=kind, data=body, timestamp=NOW.isoformat()))
         self.assertEqual(capture.pending, {})
 
     def test_incompatible_ha_version_does_not_install_hook(self):

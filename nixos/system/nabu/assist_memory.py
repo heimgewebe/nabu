@@ -21,6 +21,7 @@ from .conversation_memory import ConversationMemory, MAX_TEXT
 
 _LOGGER = logging.getLogger(__name__)
 SUPPORTED_HA_VERSION = "2026.11.2"
+PRIVATE_AGENT = "conversation.nabu_private_memory"
 MAX_PENDING = 128
 MAX_WRITES = 128
 BRIEFING_MAX_TURNS = 100
@@ -103,11 +104,13 @@ class CapturePolicy:
     native_briefings: bool = False
     briefing_tts_engines: frozenset[str] = frozenset()
     semantic_memory: bool = False
+    private_pipelines: frozenset[str] = frozenset()
+    private_stt_engines: frozenset[str] = frozenset()
 
     @classmethod
     def from_config(cls, config):
         if (not isinstance(config, dict) or not {"owners", "pipelines"} <= set(config)
-                or set(config) - {"owners", "pipelines", "briefing_model", "native_briefings", "briefing_tts_engines", "semantic_memory"}):
+                or set(config) - {"owners", "pipelines", "briefing_model", "native_briefings", "briefing_tts_engines", "semantic_memory", "private_pipelines", "private_stt_engines"}):
             raise ValueError("memory requires explicit owners and pipelines")
         values = []
         for field in ("owners", "pipelines"):
@@ -124,7 +127,15 @@ class CapturePolicy:
         semantic = config.get("semantic_memory", False)
         if type(semantic) is not bool:
             raise ValueError("semantic_memory must be boolean")
-        return cls(*values, native, frozenset(engines), semantic)
+        private = config.get("private_pipelines", [])
+        if (not isinstance(private, list) or not all(_identity(x) for x in private)
+                or not set(private) <= values[1] or (private and not semantic)):
+            raise ValueError("private_pipelines requires semantic_memory and allowed pipelines")
+        stt = config.get("private_stt_engines", [])
+        if (not isinstance(stt, list) or not all(_identity(x) for x in stt)
+                or (stt and not private)):
+            raise ValueError("private_stt_engines requires explicit private_pipelines")
+        return cls(*values, native, frozenset(engines), semantic, frozenset(private), frozenset(stt))
 
     def permits(self, owner, pipeline):
         return _identity(owner) and _identity(pipeline) and owner in self.owners and pipeline in self.pipelines
@@ -157,7 +168,7 @@ class AssistCapture:
     def observe(self, *, owner, pipeline, run_id, event_type, data, timestamp):
         if not _identity(run_id):
             return None
-        if not self.policy.permits(owner, pipeline):
+        if not self.policy.permits(owner, pipeline) or pipeline in self.policy.private_pipelines:
             # Never complete an earlier turn under a changed or untrusted identity.
             self.pending.pop(run_id, None)
             return None
@@ -170,7 +181,8 @@ class AssistCapture:
                 self.pending.pop(run_id, None)
                 return None
             conversation_id, text = data.get("conversation_id"), data.get("intent_input")
-            if (not _identity(conversation_id) or not _text(text)
+            if (data.get("engine") == "nabu_private_recall"
+                    or not _identity(conversation_id) or not _text(text)
                     or (self.policy.native_briefings and _native_briefing_days(text) is not None)
                     or ((self.policy.native_briefings or self.policy.semantic_memory)
                         and _private_memory_command(text) is not None)):
@@ -437,7 +449,7 @@ async def _semantic_briefing(model, evidence):
     return _excerpt(message["content"], BRIEFING_MAX_SPEECH)
 
 
-def install_private_recall(hass, policy, build_briefing, private_memory=None):
+def install_private_recall(hass, policy, build_briefing, private_memory=None, private_agent_ready=lambda: False):
     """Intercept explicit recall before HA enters the shared conversation log.
 
     Do not register an IntentTool or append the answer to any agent chat log.
@@ -449,6 +461,17 @@ def install_private_recall(hass, policy, build_briefing, private_memory=None):
         return False
     try:
         from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
+        if policy.private_pipelines:
+            from homeassistant.components.assist_pipeline.default_pipeline import PipelineRunValidationError
+            original_validate = _DefaultPipelineProcessor.async_validate
+            # The pinned HA method has a deferred TYPE_CHECKING annotation
+            # that inspect.signature evaluates on Python 3.14.
+            code = original_validate.__code__
+            if (not inspect.iscoroutinefunction(original_validate)
+                    or code.co_argcount != 2 or code.co_kwonlyargcount
+                    or code.co_varnames[:2] != ("self", "request")
+                    or getattr(original_validate, "_nabu_private_validate", False)):
+                return False
         from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
         from homeassistant.components.conversation import ConversationResult
         from homeassistant.components.conversation.chat_log import current_chat_log
@@ -464,34 +487,72 @@ def install_private_recall(hass, policy, build_briefing, private_memory=None):
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
 
+    def private_mode(host):
+        return (host.pipeline.id in policy.private_pipelines
+                or getattr(host.pipeline, "conversation_engine", None) == PRIVATE_AGENT)
+
+    def private_ready(host):
+        return (private_agent_ready()
+                and host.pipeline.id in policy.private_pipelines
+                and getattr(host.pipeline, "conversation_engine", None) == PRIVATE_AGENT
+                and not getattr(host.pipeline, "prefer_local_intents", True))
+
+    if policy.private_pipelines:
+        @wraps(original_validate)
+        async def validate(self, request):
+            host = self.host
+            if host.hass is hass and private_mode(host):
+                # Before provider preparation or any audio streaming. The
+                # explicitly allowlisted engine identities must be local,
+                # as verified at deployment. No wake-word/direct-TTS mode.
+                if (not private_ready(host)
+                        or host.start_stage not in ("stt", "intent")
+                        or host.end_stage not in ("intent", "tts")
+                        or (host.start_stage == "stt"
+                            and (host.pipeline.stt_engine not in policy.private_stt_engines
+                                 or not policy.permits(host.context.user_id, host.pipeline.id)
+                                 or host.satellite_id is not None))
+                        or (host.end_stage == "tts"
+                            and host.pipeline.tts_engine not in policy.briefing_tts_engines)):
+                    raise PipelineRunValidationError("NABU private pipeline configuration not permitted")
+            return await original_validate(self, request)
+
     @wraps(original)
     async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
         host = self.host
         days = _native_briefing_days(intent_input) if policy.native_briefings else None
         command = _private_memory_command(intent_input)
-        if host.hass is not hass or (days is None and command is None):
+        isolated = private_mode(host)
+        if host.hass is not hass or (not isolated and days is None and command is None):
             return await original(self, intent_input, conversation_id,
                                   conversation_extra_system_prompt)
 
         # Never pass a recognized recall to the general agent, even on denial.
         speech = ("Private Erinnerungen sind in dieser Assist-Sitzung nicht verfügbar."
-                  if command is not None else
+                  if isolated or command is not None else
                   "Private Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
+        # The chosen pipeline, not the ASR text, establishes the private
+        # routing boundary. A misconfigured engine is never a fallback.
+        mode_ready = (private_ready(host)
+                      and getattr(getattr(self, "intent_agent", None), "id", None) == PRIVATE_AGENT)
+        if isolated and mode_ready and command is None and days is None:
+            speech = "Privater Modus: Bitte nenne einen gültigen privaten Merkbefehl."
         owner = host.context.user_id
         text_only = host.end_stage == "intent"
         local_tts = (host.end_stage == "tts"
                      and host.pipeline.tts_engine in policy.briefing_tts_engines)
         if (policy.permits(owner, host.pipeline.id) and host.satellite_id is None
-                and (text_only or local_tts) and current_chat_log.get() is None):
+                and (text_only or local_tts) and current_chat_log.get() is None
+                and (not isolated or mode_ready)):
             try:
                 # The outer websocket session may not yet be user-bound.
                 # Preserve HA's normal ownership check before retrieving anything.
                 with async_get_chat_session(hass, conversation_id, context=host.context) as session:
                     if session.user_id == owner and session.conversation_id == conversation_id:
                         if command is not None:
-                            if policy.semantic_memory and private_memory is not None:
+                            if mode_ready and policy.semantic_memory and private_memory is not None:
                                 speech = await private_memory(owner, command)
-                        else:
+                        elif days is not None:
                             result = await build_briefing(owner, {"days": days})
                             speech = result["speech"]
             except Exception:
@@ -515,8 +576,43 @@ def install_private_recall(hass, policy, build_briefing, private_memory=None):
         return speech, False
 
     recognize_intent._nabu_private_recall = True
+    if policy.private_pipelines:
+        validate._nabu_private_validate = True
+        _DefaultPipelineProcessor.async_validate = validate
     _DefaultPipelineProcessor.recognize_intent = recognize_intent
     return True
+
+
+async def register_private_agent(hass):
+    """Only expose this pipeline engine after the pre-agent guard is installed.
+
+    Direct conversation calls never access memories, tools or other agents.
+    A missing engine after incompatible upgrades fails pipeline preparation.
+    """
+    from homeassistant.components import conversation
+    from homeassistant.helpers.intent import IntentResponse
+
+    if conversation.async_get_agent(hass, PRIVATE_AGENT) is not None:
+        return False
+
+    class PrivateMemoryAgent(conversation.ConversationEntity):
+        _attr_name = "NABU Privat"
+        _attr_unique_id = "nabu_private_memory"
+
+        @property
+        def supported_languages(self):
+            return ["de", "en"]
+
+        async def async_process(self, user_input):
+            response = IntentResponse(language=user_input.language)
+            response.async_set_speech("Private Erinnerungen nur über den privaten Assist-Modus oder authentifizierte Dienste.")
+            return conversation.ConversationResult(response=response,
+                                                   conversation_id=user_input.conversation_id)
+
+    entity = PrivateMemoryAgent()
+    entity.entity_id = PRIVATE_AGENT
+    await hass.data[conversation.DATA_COMPONENT].async_add_entities([entity])
+    return conversation.async_get_agent(hass, PRIVATE_AGENT) is entity
 
 
 def _open_store(hass):
@@ -675,7 +771,7 @@ async def async_setup_memory(hass, config):
             if operation == "remember":
                 row = await hass.async_add_executor_job(lambda: store.save_memory(
                     owner=owner, topic=topic, value=value, kind="note", expected_version=None))
-                return ("Privat gespeichert." if row is not None else
+                return (f"Privat gespeichert. Thema: {row['topic']}. Inhalt: {row['value']}" if row is not None else
                         "Zu diesem Thema gibt es schon einen Eintrag. Bitte korrigiere ihn ausdrücklich.")
             if operation == "correct":
                 def correct():
@@ -686,7 +782,7 @@ async def async_setup_memory(hass, config):
                                              kind=old["kind"], expected_version=old["version"],
                                              source_turn_id=old["source_turn_id"])
                 row = await hass.async_add_executor_job(correct)
-                return ("Privat korrigiert." if row is not None else
+                return (f"Privat korrigiert. Thema: {row['topic']}. Inhalt: {row['value']}" if row is not None else
                         "Kein Eintrag vorhanden oder zwischenzeitlich geändert.")
             if operation == "recall":
                 row = await hass.async_add_executor_job(lambda: store.get_memory(owner=owner, topic=topic))
@@ -713,9 +809,14 @@ async def async_setup_memory(hass, config):
                                  supports_response=SupportsResponse.ONLY)
     capture_active = install_capture(hass, store, policy)
     if capture_active and (policy.native_briefings or policy.semantic_memory):
-        installed = install_private_recall(hass, policy, build_briefing, private_memory)
+        installed = install_private_recall(hass, policy, build_briefing, private_memory,
+                                           lambda: semantic_recall_active)
         private_recall_active = installed and policy.native_briefings
-        semantic_recall_active = installed and policy.semantic_memory
+        if installed and policy.semantic_memory and policy.private_pipelines:
+            try:
+                semantic_recall_active = await register_private_agent(hass)
+            except Exception:
+                _LOGGER.warning("NABU memory: private agent unavailable")
         if not installed:
             _LOGGER.warning("NABU memory: private speech recall unavailable; use authenticated service")
     if not capture_active:
