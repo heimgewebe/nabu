@@ -47,16 +47,25 @@ und Wyoming sowie die aktive Modellbindung vor der produktiven Freigabe
 verhindert Gedächtniszugriff über unzulässige Routen, nicht die allgemeine
 Audioverarbeitung einer anderweitig konfigurierten HA-Pipeline.
 
-Die bereits vorhandene HA-Gesprächshistorie (ChatLog) begrenzt die
-Werkzeugketten: Nach einem externen NABU-Werkzeugresultat sind persönliche
-Gedächtniszugriffe in diesem Kontext nicht erlaubt. Enthält der Kontext
-eine tatsächlich abgerufene oder gespeicherte Erinnerung, verweigern die
-registrierten Websuch-, Weblese-, Browser-, ChatGPT-, Wetter- und
-Musikwerkzeuge ihren Aufruf vor Providerzugriff oder Seiteneffekt.
-Auch ein späterer Dialogbeitrag desselben erhaltenen ChatLogs ändert
-diese Grenze nicht. Eine unabhängige neue Unterhaltung kann die normalen
-Werkzeuge wieder verwenden; kein gesonderter Assistent nötig. Der
-Modellprompt erklärt die Grenze, aber die Prüfung erfolgt im Code.
+Die vorhandene HA-Gesprächshistorie (ChatLog) begrenzt die
+Werkzeugketten. Der erste zugelassene Gedächtnis- oder sonstige
+NABU-Werkzeugaufruf reserviert seine Werkzeugfamilie synchron auf
+dem tatsächlichen ChatLog vor dem ersten await. Damit kann kein
+parallel gestarteter Aufruf der anderen Familie zwischen Zulassung
+und Ergebnisablage durchrutschen. Auch bereits vorhandene Resultate
+werden berücksichtigt; eine reine Kontextablehnung verändert die
+zulässige Familie nicht. Alle übrigen von NABU registrierten Werkzeuge,
+einschließlich Grabowski-Status und -Auftragsübergabe, werden standardmäßig
+einbezogen. Das verhindert unter anderem, dass untrusted Toolresultate
+Gedächtnisänderungen auslösen oder Erinnerungsinhalte an Grabowski-Aufträge
+weitergereicht werden.
+
+Die Reservierung bleibt bewusst auch bei leeren Resultaten oder Fehlern
+bis zum Ende dieses HA-ChatLogs bestehen. Eine neue Unterhaltung desselben
+Assistenten erlaubt wieder gewöhnliche externe oder Gedächtnisanfragen;
+kein gesonderter Assistent nötig. Der Modellprompt erklärt die Grenze,
+die Prüfung erfolgt im Code. Das ist eine konservative Einschränkung
+gemischter Werkzeugketten, keine besondere Bediengrammatik.
 
 Das ist bewusst keine allgemeine Informationsflussgarantie für beliebige
 HA-Plugins, native Aktionen, Agentenwechsel oder vom Nutzer selbst
@@ -102,11 +111,14 @@ Werkzeugs mit tatsächlichen HA-Kontextobjekten, zugelassene und
 abgewiesene Agenten/Konten, Ausführungsprüfung, Konfliktabwehr,
 Korrektur, Suche, Löschung und Persistenz. Zusätzlich prüft er
 nicht zugelassene Sprachrouten sowie tatsächliche HA-ChatLog-Objekte:
-synthetisch eingeschleuste externe Anweisungen können Erinnerungen
-weder lesen noch ändern, und die sechs registrierten externen Werkzeuge
-erreichen nach einem Erinnerungsresultat nicht ihren Provider.
-Eine frische Unterhaltung bleibt für gewöhnliche externe Anfragen
-verfügbar. Er verwendet synthetische
+synthetisch eingeschleuste Web- und Grabowski-Anweisungen können
+Erinnerungen weder lesen noch ändern. Alle acht registrierten sonstigen
+NABU-Werkzeuge werden vor ihrer Wirkung abgewiesen, sobald der Kontext
+für Gedächtnis reserviert ist. Beide Parallelitätsreihenfolgen mit einem
+noch nicht abgeschlossenen Aufruf sind an tatsächlichen HA-Objekten
+getestet. Schnelle Unit-Tests ergänzen Argument-, Versions-,
+Ablehnungs- und Parallelitätsregressionen. Eine frische Unterhaltung
+bleibt für gewöhnliche externe Anfragen verfügbar. Der Test verwendet synthetische
 Daten und keinen produktiven Modellaufruf oder Mikrofonpfad. Die
 natürliche Modellwahl des Werkzeugs, lokale Audioverarbeitung und
 autorisierte produktive Sprachabnahme sind getrennt nachzuweisen.

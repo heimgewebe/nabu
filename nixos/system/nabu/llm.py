@@ -29,13 +29,10 @@ from homeassistant.helpers.llm import (
 )
 
 DOMAIN = "nabu_web"
-# These NABU tools consume external data or can send model-generated text
-# outside Heimgewebe. Keep their results separate from personal memory in
-# the *existing* HA conversation context, not in another assistant/mode.
-_EXTERNAL_MEMORY_TOOLS = frozenset({
-    "nabu_web__search", "nabu_web__read_page", "nabu_web__browser",
-    "nabu_web__chatgpt", "nabu_web__weather", "nabu_web__play_music",
-})
+# Every non-memory tool registered by NABU participates in the same
+# boundary. Grabowski is local, but its results may contain untrusted
+# text and its work requests may be forwarded to external agents.
+_MEMORY_TOOL_NAME = "nabu_web__memory"
 _CONTEXT_CONFLICT = "Persönliche Erinnerungen und externe Werkzeuge nicht im selben Gesprächskontext verwenden."
 TIMEOUT = aiohttp.ClientTimeout(total=15)
 BROWSER_URL = "http://127.0.0.1:9224"
@@ -1136,19 +1133,6 @@ class GrabowskiStatus(Tool):
             return message(exc)
 
 
-def _conversation_tool_results(hass):
-    """Read the actual retained HA log, never a model-supplied history."""
-    try:
-        from homeassistant.components.conversation.chat_log import current_chat_log, ToolResultContent
-    except ImportError:
-        # No personal tool is executable without the actual HA chat log.
-        return None
-    log = current_chat_log.get()
-    if log is None or log.hass is not hass:
-        return None
-    return [entry for entry in log.content if isinstance(entry, ToolResultContent)]
-
-
 def _context_denial():
     return ToolResult(data={"error": _CONTEXT_CONFLICT}, error=True)
 
@@ -1157,17 +1141,45 @@ def _is_context_denial(result):
     return result.error and result.data == {"error": _CONTEXT_CONFLICT}
 
 
+def _admit_tool_context(hass, *, memory):
+    """Admit one tool family in the existing HA chat log, before any await.
+
+    HA may start parallel streaming tool tasks before appending their
+    results. Reserve the family synchronously on the actual chat object,
+    not merely on a result or on an individual cached tool instance.
+    The reservation lives exactly as long as that HA conversation.
+    """
+    try:
+        from homeassistant.components.conversation.chat_log import current_chat_log, ToolResultContent
+    except ImportError:
+        return not memory
+    log = current_chat_log.get()
+    if log is None or log.hass is not hass:
+        return not memory
+    family = "memory" if memory else "other"
+    reserved = getattr(log, "_nabu_tool_family", None)
+    if reserved is not None and reserved != family:
+        return False
+    # Cover pre-existing tool results as well. A refusal is not an
+    # admitted tool call, so it must not poison the winning family.
+    for row in log.content:
+        if not isinstance(row, ToolResultContent) or not row.tool_name.startswith("nabu_web__"):
+            continue
+        if _is_context_denial(row.result):
+            continue
+        previous = "memory" if row.tool_name == _MEMORY_TOOL_NAME else "other"
+        if previous != family:
+            return False
+    log._nabu_tool_family = family
+    return True
+
+
 def _guard_external_tool(tool):
-    """Apply the one shared boundary to registered NABU external tools."""
+    """Apply the shared boundary to every non-memory NABU tool."""
     original = tool.async_call
 
     async def guarded(hass, tool_input, llm_context):
-        results = _conversation_tool_results(hass)
-        if results is not None and any(
-            row.tool_name == "nabu_web__memory"
-            and (row.result.data.get("memories") or row.result.data.get("memory"))
-            for row in results
-        ):
+        if not _admit_tool_context(hass, memory=False):
             return _context_denial()
         return await original(hass, tool_input, llm_context)
 
@@ -1178,7 +1190,7 @@ def _guard_external_tool(tool):
 class PersonalMemory(Tool):
     """Owner-scoped memory through the existing local services."""
 
-    name = "nabu_web__memory"
+    name = _MEMORY_TOOL_NAME
     title = "Persönliche Erinnerungen suchen, merken, korrigieren oder vergessen"
     description = (
         "Suche bei relevanten Fragen nach früheren persönlichen Aussagen, Präferenzen "
@@ -1214,12 +1226,6 @@ class PersonalMemory(Tool):
         # Check again at execution; the tool list may belong to a prior request.
         if not memory_tool_available(hass, llm_context) or tool_input.external:
             return ToolResult(data={"error": "Persönliches Gedächtnis nicht verfügbar."})
-        results = _conversation_tool_results(hass)
-        if results is None or any(
-            row.tool_name in _EXTERNAL_MEMORY_TOOLS and not _is_context_denial(row.result)
-            for row in results
-        ):
-            return _context_denial()
         args = dict(tool_input.tool_args)
         op = args.pop("operation", None)
         if op == "search" and set(args) <= {"text", "limit"}:
@@ -1240,6 +1246,8 @@ class PersonalMemory(Tool):
             and re.fullmatch(r"[a-f0-9]{32}", args["expected_version"])
         ):
             return ToolResult(data={"error": "Aktuelle Version aus der Suche erforderlich."})
+        if not _admit_tool_context(hass, memory=True):
+            return _context_denial()
         from homeassistant.exceptions import HomeAssistantError
         try:
             result = await hass.services.async_call(
@@ -1346,10 +1354,9 @@ def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -
             "Sachfragen dürfen bis zu sechs verständliche Sätze nötig sein."
         ),
     )
-    # Wrap every exposed external tool, even if a cached API instance no
-    # longer offers memory: the retained chat log may still contain it.
-    result.tools = [_guard_external_tool(t) if t.name in _EXTERNAL_MEMORY_TOOLS else t
-                    for t in result.tools]
+    # Default to guarding every non-memory NABU tool, including future
+    # additions and Grabowski. Cached API instances share the chat object.
+    result.tools = [_guard_external_tool(t) for t in result.tools]
     if memory_tool_available(hass, llm_context):
         result.tools.append(PersonalMemory())
     return result
