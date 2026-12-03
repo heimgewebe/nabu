@@ -91,20 +91,21 @@ class DeployTests(unittest.TestCase):
         store, source, descriptor = self.pinned_fixture()
         component = source / "nixos/system/nabu"
         (component / "manifest.json").write_bytes(b'{"domain":"nabu_web","version":"0.1.0"}\n')
-        for name in nabu.MEMORY_FILES:
+        for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES:
             (component / name).unlink()
         _, release = nabu.load_pinned_release(descriptor, store_root=store)
-        self.assertTrue(all(release[name] is None for name in nabu.MEMORY_FILES))
+        self.assertTrue(all(release[name] is None for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES))
         private = self.target.parent / "private-turns.sqlite3"
         private.write_bytes(b"synthetic data")
         self.release = release
         result = self.apply()
         self.assertEqual(result["status"], "applied")
-        self.assertTrue(all(not (self.target / name).exists() for name in nabu.MEMORY_FILES))
+        self.assertTrue(all(not (self.target / name).exists() for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES))
         self.assertEqual(private.read_bytes(), b"synthetic data")
 
     def test_memory_release_missing_pair_is_rejected(self):
         self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.2.0"}\n'
+        self.release["family_read.py"] = None
         self.release["assist_memory.py"] = None
         with self.assertRaisesRegex(ValueError, "missing or partial"):
             nabu.validate_release(self.release)
@@ -115,13 +116,21 @@ class DeployTests(unittest.TestCase):
     def test_failed_legacy_rollback_restores_memory_modules(self):
         before = nabu.snapshot(self.target)
         self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.1.0"}\n'
-        for name in nabu.MEMORY_FILES:
+        for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES:
             self.release[name] = None
         def fail():
             raise RuntimeError("synthetic smoke failure")
         with self.assertRaisesRegex(RuntimeError, "original package restored"):
             self.apply(smoke=fail)
         self.assertEqual(nabu.snapshot(self.target), before)
+
+    def test_family_module_required_and_legacy_memory_release_valid(self):
+        self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.3.0"}\n'
+        self.release["family_read.py"] = None
+        with self.assertRaisesRegex(ValueError, "missing or empty family"):
+            nabu.validate_release(self.release)
+        self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.2.0"}\n'
+        nabu.validate_release(self.release)
 
     def test_pinned_release_does_not_accept_revision_override(self):
         with self.assertRaises(SystemExit) as caught:

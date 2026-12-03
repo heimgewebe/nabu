@@ -32,7 +32,8 @@ from urllib.request import urlopen
 CORE_FILES = ("__init__.py", "manifest.json", "llm.py", "grabowski_client.py",
               "chatgpt_client.py", "radio.py")
 MEMORY_FILES = ("conversation_memory.py", "assist_memory.py")
-FILES = CORE_FILES + MEMORY_FILES
+FAMILY_FILES = ("family_read.py",)
+FILES = CORE_FILES + MEMORY_FILES + FAMILY_FILES
 REPO = Path(__file__).resolve().parents[1]
 TARGET = Path.home() / ".local/share/heimgewebe/home-assistant/custom_components/nabu_web"
 BACKUPS = Path.home() / ".local/state/nabu-deploy"
@@ -74,6 +75,16 @@ def validate_release(files):
     manifest = json.loads(files["manifest.json"])
     if not isinstance(manifest, dict) or manifest.get("domain") != "nabu_web":
         raise ValueError("manifest domain is not nabu_web")
+    # Earlier releases remain legitimate rollback targets. A new release
+    # requires its complete package, not a silently missing family module.
+    family_present = files.get("family_read.py")
+    if manifest.get("version") in ("0.1.0", "0.2.0"):
+        if family_present is not None:
+            raise ValueError("unexpected family module in legacy release")
+    else:
+        if not isinstance(family_present, bytes) or not family_present:
+            raise ValueError("missing or empty family release module")
+        ast.parse(family_present.decode("utf-8"), filename="family_read.py")
     present = [name for name in MEMORY_FILES if files.get(name) is not None]
     if not present and manifest.get("version") == "0.1.0":
         return  # Pre-memory releases remain valid rollback targets.
