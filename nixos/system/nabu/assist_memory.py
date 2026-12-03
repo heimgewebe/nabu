@@ -18,6 +18,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .conversation_memory import ConversationMemory, MAX_TEXT
+from .family_read import FAMILY_READ, FAMILY_ENGINE, native_family_query, speech as family_speech
 
 _LOGGER = logging.getLogger(__name__)
 SUPPORTED_HA_VERSION = "2026.11.2"
@@ -189,6 +190,7 @@ class AssistCapture:
                 return None
             conversation_id, text = data.get("conversation_id"), data.get("intent_input")
             if (not _identity(conversation_id) or not _text(text)
+                    or data.get("engine") == FAMILY_ENGINE
                     or (self.policy.native_briefings and _native_briefing_days(text) is not None)):
                 self.pending.pop(run_id, None)
                 return None
@@ -453,7 +455,7 @@ async def _semantic_briefing(model, evidence):
     return _excerpt(message["content"], BRIEFING_MAX_SPEECH)
 
 
-def install_private_recall(hass, policy, build_briefing):
+def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False):
     """Intercept explicit recall before HA enters the shared conversation log.
 
     Do not register an IntentTool or append the answer to any agent chat log.
@@ -472,10 +474,11 @@ def install_private_recall(hass, policy, build_briefing):
         from homeassistant.helpers.intent import IntentResponse
 
         original = _DefaultPipelineProcessor.recognize_intent
+        if getattr(original, "_nabu_private_recall", False):
+            return reuse_existing and getattr(original, "_nabu_recall_hass", None) is hass
         if (tuple(inspect.signature(original).parameters) != (
                 "self", "intent_input", "conversation_id", "conversation_extra_system_prompt")
-                or not inspect.iscoroutinefunction(original)
-                or getattr(original, "_nabu_private_recall", False)):
+                or not inspect.iscoroutinefunction(original)):
             return False
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
@@ -483,34 +486,50 @@ def install_private_recall(hass, policy, build_briefing):
     @wraps(original)
     async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
         host = self.host
-        days = _native_briefing_days(intent_input) if policy.native_briefings else None
-        if host.hass is not hass or days is None:
+        family = getattr(hass, "data", {}).get(FAMILY_READ)
+        family_query = native_family_query(intent_input) if family is not None else None
+        days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
+        if host.hass is not hass or (days is None and family_query is None):
             return await original(self, intent_input, conversation_id,
                                   conversation_extra_system_prompt)
 
         # Never pass a recognized recall to the general agent, even on denial.
-        speech = "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar."
+        speech = ("Familiengewebe ist in dieser Assist-Sitzung nicht verfügbar."
+                  if family_query is not None else "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
+        active_policy = family[0] if family_query is not None else policy
+        tts_engines = active_policy.tts_engines if family_query is not None else policy.briefing_tts_engines
         owner = host.context.user_id
         text_only = host.end_stage == "intent"
         local_tts = (host.end_stage == "tts"
-                     and host.pipeline.tts_engine in policy.briefing_tts_engines)
-        if (policy.permits(owner, host.pipeline.id) and host.satellite_id is None
+                     and host.pipeline.tts_engine in tts_engines)
+        if (active_policy.permits(owner, host.pipeline.id) and host.satellite_id is None
                 and (text_only or local_tts) and current_chat_log.get() is None):
             try:
                 # The outer websocket session may not yet be user-bound.
                 # Preserve HA's normal ownership check before retrieving anything.
                 with async_get_chat_session(hass, conversation_id, context=host.context) as session:
                     if session.user_id == owner and session.conversation_id == conversation_id:
-                        result = await build_briefing(owner, {"days": days})
-                        speech = result["speech"]
+                        if family_query is not None:
+                            # Also deny registered satellite devices even if the
+                            # incoming run did not supply satellite_id.
+                            if host.device_id is not None:
+                                from homeassistant.helpers import entity_registry as er
+                                if any(e.entity_id.startswith("assist_satellite.")
+                                       for e in er.async_entries_for_device(er.async_get(hass), host.device_id)):
+                                    raise ValueError("shared satellite")
+                            speech = family_speech(await family[1](owner, *family_query))
+                        else:
+                            result = await build_briefing(owner, {"days": days})
+                            speech = result["speech"]
             except Exception:
                 # Do not log history, session identifiers or raw exception details.
-                _LOGGER.warning("NABU memory: private recall unavailable")
+                _LOGGER.warning("NABU: private direct retrieval unavailable")
 
         # No chat-log delta or continued-conversation agent is emitted. The
         # normal processor sends the returned speech to TTS, if requested.
         host.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
-            "engine": "nabu_private_recall", "language": host.pipeline.conversation_language,
+            "engine": FAMILY_ENGINE if family_query is not None else "nabu_private_recall",
+            "language": host.pipeline.conversation_language,
             "intent_input": intent_input, "conversation_id": conversation_id,
             "device_id": host.device_id, "satellite_id": host.satellite_id,
             "prefer_local_intents": True,
@@ -524,6 +543,7 @@ def install_private_recall(hass, policy, build_briefing):
         return speech, False
 
     recognize_intent._nabu_private_recall = True
+    recognize_intent._nabu_recall_hass = hass
     _DefaultPipelineProcessor.recognize_intent = recognize_intent
     return True
 

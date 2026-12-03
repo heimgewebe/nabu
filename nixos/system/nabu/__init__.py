@@ -124,4 +124,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             await async_setup_memory(hass, options["memory"])
         except Exception:
             _LOGGER.warning("Nabu: optional conversation memory setup failed")
+    if isinstance(options, dict) and "family" in options:
+        try:
+            from .family_read import async_setup_family
+
+            await async_setup_family(hass, options["family"])
+        except Exception:
+            _LOGGER.warning("Nabu: optional family read setup failed")
     return True

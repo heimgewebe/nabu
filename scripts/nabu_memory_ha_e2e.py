@@ -55,7 +55,7 @@ async def main():
             assert pipes, 'no pipeline'
             pipe = pipes[0]
             print('pipeline engine', pipe.conversation_engine, flush=True)
-            assert await async_setup_component(hass, 'nabu_web', {'nabu_web': {'memory': {'owners': [a.id], 'pipelines': [pipe.id], 'native_briefings': True, 'semantic_memory': True}}})
+            assert await async_setup_component(hass, 'nabu_web', {'nabu_web': {'memory': {'owners': [a.id], 'pipelines': [pipe.id], 'native_briefings': True, 'semantic_memory': True}, 'family': {'origin': 'https://family.invalid', 'members': {a.id: {'login': 'device-' + 'a'*32, 'password': 'a'*43}}, 'pipelines': [pipe.id]}}})
             await hass.async_start()
             await hass.async_block_till_done()
             from custom_components.nabu_web import llm as nabu_llm
@@ -260,6 +260,24 @@ async def main():
                 assert query not in denied_speech and speech not in denied_speech
                 await assert_unchanged(row)
                 print('PASS real authenticated history isolation, native private recall, no recapture', flush=True)
+                from custom_components.nabu_web import family_read
+                async def family_fixture(policy, device, start, days, group):
+                    assert device is policy.members[a.id]
+                    assert group == "shopping" and days == 7
+                    return {"from": start.isoformat(), "to_exclusive": (start + timedelta(days=days)).isoformat(),
+                            "display_zone": "Europe/Berlin",
+                            "shopping": {"items": [{"title": "Synthetic family milk", "quantity": "2"}], "truncated": False}}
+                with patch.object(family_read, "fetch_snapshot", AsyncMock(side_effect=family_fixture)) as family_fetch:
+                    status, family_result = await service(tokens[0], "family_read", {"group": "shopping"})
+                    assert status == 200 and family_result["shopping"]["items"][0]["title"] == "Synthetic family milk"
+                    status, denied_result = await service(tokens[1], "family_read", {"group": "shopping"})
+                    assert status == 500 and denied_result is None
+                    assert "Synthetic family milk" in await say(tokens[0], "Familieneinkaufsliste")
+                    assert "Synthetic family milk" not in await say(tokens[1], "Familieneinkaufsliste")
+                    assert family_fetch.await_count == 2
+                    await assert_unchanged(row)
+                    assert "nabu_web__family_read" not in available(own)
+                print("PASS authenticated HA family service and private Assist route, foreign account denial and no recapture", flush=True)
                 assert await personal() == []
                 args = dict(topic='Lernen', value='Bilder helfen.', kind='preference')
                 assert (await memory('remember', **args))['saved'] is True
