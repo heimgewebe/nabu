@@ -25,13 +25,16 @@ MAX_BYTES = 512 * 1024
 GROUPS = ("events", "tasks", "shopping")
 PHRASES = {
     "familienübersicht": ("all", 7),
+    "gib mir eine familienübersicht": ("all", 7),
     "familienkalender heute": ("events", 1),
     "was steht heute im familienkalender": ("events", 1),
     "familienkalender nächste sieben tage": ("events", 7),
+    "welche termine haben wir in den nächsten sieben tagen": ("events", 7),
     "welche familienaufgaben sind offen": ("tasks", 7),
     "familienaufgaben": ("tasks", 7),
     "was steht auf der familieneinkaufsliste": ("shopping", 7),
     "familieneinkaufsliste": ("shopping", 7),
+    "was steht auf unserer einkaufsliste": ("shopping", 7),
 }
 
 
