@@ -50,11 +50,11 @@ Aufgaben und Einkauf sind die offenen gemeinsamen Einträge. Keine privaten
 Einträge, Beschreibungen, Objekt-IDs oder Zugangsdaten in der Antwort.
 
 Explizite Assist-Phrasen (ohne allgemeine LLM-Verarbeitung):
-- Familienübersicht
+- Familienübersicht / Gib mir eine Familienübersicht.
 - Familienkalender heute / Was steht heute im Familienkalender?
-- Familienkalender nächste sieben Tage
+- Familienkalender nächste sieben Tage / Welche Termine haben wir in den nächsten sieben Tagen?
 - Welche Familienaufgaben sind offen?
-- Familieneinkaufsliste / Was steht auf der Familieneinkaufsliste?
+- Familieneinkaufsliste / Was steht auf der Familieneinkaufsliste? / Was steht auf unserer Einkaufsliste?
 
 Die vorhandene versionsgebundene private Assist-Direktantwort wird
 wiederverwendet, auch wenn das Gesprächsgedächtnis nicht aktiviert ist.

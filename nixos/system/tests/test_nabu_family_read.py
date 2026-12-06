@@ -71,6 +71,20 @@ class Contract(unittest.TestCase):
         self.assertIsNone(family.native_family_query("Lösche den Familienkalender"))
         self.assertIsNone(family.native_family_query("Was steht auf der Einkaufsliste?"))
 
+    def test_requested_natural_queries(self):
+        for phrase, expected in (
+            ("Gib mir eine Familienübersicht.", ("all", 7)),
+            ("Was steht heute im Familienkalender?", ("events", 1)),
+            ("Welche Termine haben wir in den nächsten sieben Tagen?", ("events", 7)),
+            ("Welche Familienaufgaben sind offen?", ("tasks", 7)),
+            ("Was steht auf unserer Einkaufsliste?", ("shopping", 7)),
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(family.native_family_query(phrase), expected)
+                self.assertEqual(family.native_family_query(phrase.upper()), expected)
+        self.assertIsNone(family.native_family_query("Setze Milch auf unsere Einkaufsliste."))
+        self.assertIsNone(family.native_family_query("Welche privaten Termine haben wir in den nächsten sieben Tagen?"))
+
     def test_projection_and_truthful_speech(self):
         raw = snapshot()
         data = family.project(raw, DAY, 7, "all")
