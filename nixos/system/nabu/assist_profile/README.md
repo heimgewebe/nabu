@@ -148,6 +148,12 @@ Ein explizites `--model` wählt weiterhin einen Vergleichskandidaten.
 Der Eval nutzt einen synthetischen Basisprompt, Temperatur 0 und keine
 privaten HA-Prompts oder realen Geräte-Schemas. Er führt keine Werkzeuge aus.
 Er ist deshalb ein reproduzierbarer Routingtest, **keine** Assist-Endabnahme.
+Der Smoke unterscheidet unbestimmte Künstlerwünsche (Rückfrage), beliebige
+Musik, einen benannten Künstler und Musik-Stopp; ein fehlgeschlagener Fall
+ergibt Exitcode 1. Die 100 eingefrorenen Entwicklungsfragen bleiben unverändert,
+die korrigierte Musik-Werkzeugdefinition und Aktionswertung ändern jedoch die
+Vergleichsbasis. Der reguläre `--run` berichtet wie bisher auch Fehlfälle in
+der Summary, statt bei einem einzelnen Modellfehler abzubrechen.
 Manifest und Summary binden Profil, Prompt und Optionen; alte Ergebnisse mit
 8192 Kontext, Thinking aus und 190 Ausgabetokens bleiben historische
 Vergleichsmessungen und sind nicht direkt mit dem neuen Profil vergleichbar.
