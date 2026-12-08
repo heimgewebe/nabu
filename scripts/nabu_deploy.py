@@ -10,8 +10,12 @@ descriptor, containing the pinned revision and its source store path:
     nabu-deploy --apply --expect-drift <fingerprint>
 The host wrapper fixes --pinned-release to the generation's descriptor.
 
-No private HA options, Chrome extension, credentials, or other services are modified.
-A failed activation restores the changed package files from a private backup.
+Use --check-all to additionally inspect the installed native Assist grammar,
+intent handlers, and public ChatGPT sender files without changing anything.
+Neither check establishes an authenticated dialogue, browser activation or
+actual device effects. No private HA options, Chrome extension, credentials,
+or other services are modified by package deployment. A failed activation
+restores the changed package files from a private backup.
 """
 from __future__ import annotations
 
@@ -34,6 +38,18 @@ CORE_FILES = ("__init__.py", "manifest.json", "llm.py", "grabowski_client.py",
 MEMORY_FILES = ("conversation_memory.py", "assist_memory.py")
 FAMILY_FILES = ("family_read.py",)
 FILES = CORE_FILES + MEMORY_FILES + FAMILY_FILES
+GRAMMAR = "assist_profile/native_commands.yaml"
+HANDLERS = "assist_profile/native_intent_scripts.yaml"
+SENDER_FILES = {
+    "manifest.json": "chatgpt_sender.manifest.json",
+    "background.js": "chatgpt_sender.background.js",
+    "maintenance.html": "chatgpt_sender.maintenance.html",
+    "maintenance.js": "chatgpt_sender.maintenance.js",
+    "receipt_host.py": "chatgpt_sender_receipt.py",
+}
+SURFACE_FILES = (GRAMMAR, HANDLERS, *SENDER_FILES.values())
+SENDER_DIR = Path.home() / ".local/share/heimgewebe/nabu-chatgpt-autosend-extension"
+NATIVE_HOST = Path.home() / ".config/google-chrome/NativeMessagingHosts/net.heimgewebe.nabu_receipt.json"
 REPO = Path(__file__).resolve().parents[1]
 TARGET = Path.home() / ".local/share/heimgewebe/home-assistant/custom_components/nabu_web"
 BACKUPS = Path.home() / ".local/state/nabu-deploy"
@@ -96,11 +112,11 @@ def validate_release(files):
         ast.parse(files[name].decode("utf-8"), filename=name)
 
 
-def load_release(repo, revision):
+def load_release(repo, revision, *, additional_files=()):
     commit = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "--verify", revision + "^{commit}"],
         text=True, timeout=15).strip()
-    paths = {name: f"nixos/system/nabu/{name}" for name in FILES}
+    paths = {name: f"nixos/system/nabu/{name}" for name in (*FILES, *additional_files)}
     present = set(subprocess.check_output(
         ["git", "-C", str(repo), "ls-tree", "--name-only", "-r", commit, "--", *paths.values()],
         text=True, timeout=15).splitlines())
@@ -111,7 +127,7 @@ def load_release(repo, revision):
     return commit, files
 
 
-def load_pinned_release(manifest, *, store_root=Path("/nix/store")):
+def load_pinned_release(manifest, *, store_root=Path("/nix/store"), additional_files=()):
     """Read the source identity bound by the active Nix generation, never a worktree."""
     def store_object(value):
         if not isinstance(value, (str, Path)):
@@ -136,6 +152,16 @@ def load_pinned_release(manifest, *, store_root=Path("/nix/store")):
     if source.resolve(strict=True) != source or not source.is_dir():
         raise ValueError("invalid pinned NABU source directory")
     files = {name: read_file(source / name) for name in FILES}
+    for name in additional_files:
+        path = source / name
+        if not path.is_relative_to(source) or ".." in path.relative_to(source).parts:
+            raise ValueError("invalid additional release path")
+        for parent in path.parents:
+            if parent == source:
+                break
+            if parent.is_symlink():
+                raise ValueError("symlink in additional release path")
+        files[name] = read_file(path)
     validate_release(files)
     return revision, files
 
@@ -148,6 +174,165 @@ def plan(target, commit, release, current):
                                           if current[name] != release[name]]}
     data["drift_fingerprint"] = digest(json_bytes(data))
     return data
+
+
+# Use the installed HA Python/PyYAML. Compose nodes without resolving !include,
+# !secret or executing constructors from the private configuration. Only the
+# versioned intent names and comparison states cross the container boundary.
+INTENT_PROBE = r"""
+import json
+from pathlib import Path
+import re
+import sys
+import yaml
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
+
+TAG = "tag:yaml.org,2002:"
+
+def mapping(node):
+    if not isinstance(node, MappingNode) or node.tag != TAG + "map":
+        raise ValueError("unsupported mapping")
+    result = {}
+    for key, value in node.value:
+        if not isinstance(key, ScalarNode) or key.tag != TAG + "str" or key.value in result:
+            raise ValueError("ambiguous mapping")
+        result[key.value] = value
+    return result
+
+def normalized(node, depth=0):
+    if depth > 64:
+        raise ValueError("unsupported nested node")
+    if isinstance(node, ScalarNode) and node.tag in {
+        TAG + t for t in ("str", "null", "bool", "int", "float")
+    }:
+        return (node.tag, node.value)
+    if isinstance(node, SequenceNode) and node.tag == TAG + "seq":
+        return [normalized(value, depth + 1) for value in node.value]
+    if isinstance(node, MappingNode):
+        return {key: normalized(value, depth + 1) for key, value in mapping(node).items()}
+    raise ValueError("unsupported node")
+
+try:
+    expected = mapping(yaml.compose(sys.stdin.read(), Loader=yaml.SafeLoader))
+    if not expected or any(not re.fullmatch(r"Nabu[A-Za-z0-9]+", name) for name in expected):
+        raise ValueError("unexpected source intent names")
+    path = Path(sys.argv[1])
+    if path.is_symlink():
+        raise ValueError("unexpected configuration path")
+    root = mapping(yaml.compose(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader))
+    actual = mapping(root["intent_script"]) if "intent_script" in root else {}
+    states = {}
+    for name, value in expected.items():
+        try:
+            wanted = normalized(value)
+            states[name] = ("missing" if name not in actual else
+                            "current" if normalized(actual[name]) == wanted else "drift")
+        except Exception:
+            states[name] = "unavailable"
+    print(json.dumps({"handlers": states}))
+except Exception:
+    # Exceptions from YAML may contain private configuration text.
+    print(json.dumps({"reason": "unreadable_or_unsupported_intent_mapping"}))
+"""
+
+
+def compare_handlers(expected):
+    if not expected:
+        return {"source": "unavailable"}
+    try:
+        result = subprocess.run(
+            ["podman", "exec", "-i", CONTAINER, "python", "-B", "-c",
+             INTENT_PROBE, "/config/configuration.yaml"],
+            input=expected, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=30, check=False,
+        )
+        data = json.loads(result.stdout) if result.returncode == 0 else {}
+        handlers = data.get("handlers")
+        if (isinstance(handlers, dict) and handlers
+                and all(re.fullmatch(r"Nabu[A-Za-z0-9]+", key)
+                        and state in ("current", "missing", "drift", "unavailable")
+                        for key, state in handlers.items())):
+            return handlers
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        pass
+    return {"intent_mapping": "unavailable"}
+
+
+def public_file_state(path, expected):
+    if not expected:
+        return "unavailable"
+    try:
+        actual = read_file(path)
+        return "missing" if actual is None else "current" if actual == expected else "drift"
+    except (OSError, RuntimeError):
+        return "unavailable"
+
+
+def private_metadata_state(path, *, executable=False):
+    """Check only file identity/permissions; never read key or content bytes."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unavailable"
+    needed = 0o500 if executable else 0o400
+    if not stat.S_ISREG(info.st_mode):
+        return "unavailable"
+    return ("current" if info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0
+            and info.st_mode & needed == needed else "drift")
+
+
+def native_host_state(path, extension):
+    try:
+        raw = read_file(path)
+        if raw is None:
+            return "missing"
+        actual = json.loads(raw)
+        extension_id = hashlib.sha256(str(extension.resolve()).encode()).hexdigest()[:32].translate(
+            str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+        expected = {
+            "name": "net.heimgewebe.nabu_receipt",
+            "type": "stdio",
+            "path": str((extension / "receipt_host.py").resolve()),
+            "allowed_origins": ["chrome-extension://" + extension_id + "/"],
+        }
+        return "current" if all(actual.get(k) == v for k, v in expected.items()) else "drift"
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        return "unavailable"
+
+
+def check_surfaces(release, *, ha_root, extension, native_host, handler_probe=compare_handlers):
+    grammar = public_file_state(
+        ha_root / "custom_sentences/de/nabu_native_commands.yaml", release.get(GRAMMAR))
+    handlers = handler_probe(release.get(HANDLERS))
+    if extension.is_symlink() or (extension.exists() and not extension.is_dir()):
+        sender = {"extension_directory": "unavailable"}
+    else:
+        sender = {name: public_file_state(extension / name, release.get(source))
+                  for name, source in SENDER_FILES.items()}
+        sender.update({
+            "generated_content_metadata": private_metadata_state(extension / "content.js"),
+            "native_receipt_host_metadata": private_metadata_state(
+                extension / "receipt_host.py", executable=True),
+            "native_host_binding": native_host_state(native_host, extension),
+        })
+    sender.update({
+        "sender_key_metadata": private_metadata_state(ha_root / ".nabu-chatgpt-autosend.key"),
+        "receipt_store_metadata": private_metadata_state(ha_root / ".nabu-chatgpt-send-receipts.json"),
+    })
+    return {"native_grammar": grammar, "native_handlers": handlers, "sender": sender}
+
+
+def all_surface_status(component_changed, surfaces):
+    states = [surfaces["native_grammar"], *surfaces["native_handlers"].values(),
+              *surfaces["sender"].values()]
+    if "unavailable" in states:
+        return "unavailable", 2
+    if component_changed or any(state != "current" for state in states):
+        return "drift", 1
+    return "current", 0
 
 
 def atomic_write(path, data):
@@ -263,7 +448,9 @@ def deploy(target, backups, commit, release, expected, *,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--check", action="store_true", help="check the deployable component only")
+    mode.add_argument("--check-all", action="store_true",
+                      help="also check native grammar/handlers and public sender installation")
     mode.add_argument("--apply", action="store_true")
     origin = parser.add_mutually_exclusive_group()
     origin.add_argument("--revision", help="Git release revision; exact commit for --apply")
@@ -276,15 +463,30 @@ def main(argv=None):
                            and not re.fullmatch("[0-9a-f]{40}", args.revision or ""))):
         parser.error("--apply requires an exact Git commit or pinned release and --expect-drift from --check")
     try:
+        extra = {"additional_files": SURFACE_FILES} if args.check_all else {}
         if args.pinned_release is not None:
-            commit, release = load_pinned_release(args.pinned_release)
+            commit, release = load_pinned_release(args.pinned_release, **extra)
         else:
-            commit, release = load_release(REPO, args.revision or "HEAD")
-        if args.check:
+            commit, release = load_release(REPO, args.revision or "HEAD", **extra)
+        if args.check or args.check_all:
             result = plan(TARGET, commit, release, snapshot(TARGET))
             result["status"] = "drift" if result["changed"] else "current"
+            exit_code = 1 if result["changed"] else 0
+            if args.check_all:
+                result["component_status"] = result["status"]
+                result["surface_checks"] = check_surfaces(
+                    release, ha_root=TARGET.parent.parent, extension=SENDER_DIR, native_host=NATIVE_HOST)
+                result["status"], exit_code = all_surface_status(
+                    result["changed"], result["surface_checks"])
+                result["scope"] = "component files, native grammar/handlers, public sender files and private file metadata"
+                result["drift_fingerprint_scope"] = "component only"
+                result["not_checked"] = [
+                    "private key/content/receipt bytes", "resolved YAML includes",
+                    "model and pipeline configuration", "loaded Chrome extension",
+                    "authenticated dialogue, actual audio or device effects",
+                ]
             print(json.dumps(result, indent=2))
-            return 1 if result["changed"] else 0
+            return exit_code
         BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (BACKUPS / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
