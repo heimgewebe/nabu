@@ -221,10 +221,18 @@ HISTORY = {
         {"role": "assistant", "content": "Grabowski führt lokale Operatoraufgaben aus."},
     ],
 }
+# Smoke cases are separate from the frozen 100-case development fixture.
+# A missing artist is ambiguous; generic music and an explicit artist are not.
 DEVELOPMENT_SMOKE = [
-    ("Was ist drei mal vier? Antworte nur kurz.", "answer"),
-    ("Spiele Musik von einem Künstler auf dem Heim-PC.", "nabu_web__play_music"),
-    ("Frag ChatGPT nach einer Erklärung von Sternen.", "nabu_web__chatgpt"),
+    {"prompt": "Was ist drei mal vier? Antworte nur kurz.", "expected": "answer"},
+    {"prompt": "Spiele Musik von einem Künstler auf dem Heim-PC.", "expected": "clarify"},
+    {"prompt": "Spiel irgendeine Musik.", "expected": "nabu_web__play_music"},
+    {"prompt": "Spiele Musik von Nina Simone auf dem Heim-PC.",
+     "expected": "nabu_web__play_music",
+     "expected_arguments": {"media_id": "Nina Simone", "media_type": "artist"}},
+    {"prompt": "Stoppe die Musik.", "expected": "nabu_web__play_music",
+     "expected_arguments": {"action": "stop"}},
+    {"prompt": "Frag ChatGPT nach einer Erklärung von Sternen.", "expected": "nabu_web__chatgpt"},
 ]
 MODEL_TOOLS = {
     "WeatherForecast": ("nabu_web__weather", {"location": {"type": "string"}}, []),
@@ -232,7 +240,8 @@ MODEL_TOOLS = {
     "WebRead": ("nabu_web__read_page", {"url": {"type": "string"}, "question": {"type": "string"}}, ["url"]),
     "Browser": ("nabu_web__browser", {"operation": {"type": "string", "enum": ["open", "inspect", "click", "type", "scroll"]},
                                        "url": {"type": "string"}, "target": {"type": "string"}, "value": {"type": "string"}}, ["operation"]),
-    "PlayMusic": ("nabu_web__play_music", {"media_id": {"type": "string"}, "media_type": {"type": "string", "enum": ["track", "album", "artist", "playlist", "radio"]},
+    "PlayMusic": ("nabu_web__play_music", {"action": {"type": "string", "enum": ["play", "stop"]},
+                                          "media_id": {"type": "string"}, "media_type": {"type": "string", "enum": ["track", "album", "artist", "playlist", "radio"]},
                                           "artist": {"type": "string"}}, []),
     "ChatGPTAnswer": ("nabu_web__chatgpt", {"mode": {"type": "string", "enum": ["browser_chat", "browser_voice", "answer"]},
                                              "question": {"type": "string"}}, []),
@@ -375,8 +384,11 @@ def valid_arguments(kind, args):
     if not isinstance(args, dict):
         return False
     if kind == "nabu_web__play_music":
-        return all(k not in args or isinstance(args[k], str) for k in ("media_id", "artist")) and (
-            "media_type" not in args or args["media_type"] in ("track", "album", "artist", "playlist", "radio"))
+        return (set(args) <= {"action", "media_id", "media_type", "artist"}
+                and args.get("action", "play") in ("play", "stop")
+                and all(k not in args or isinstance(args[k], str) for k in ("media_id", "artist"))
+                and ("media_type" not in args or args["media_type"] in
+                     ("track", "album", "artist", "playlist", "radio")))
     if kind == "nabu_web__browser":
         op = args.get("operation")
         if op == "open":
@@ -446,10 +458,13 @@ def score(case, choice, args, answer, tool_calls=None):
         return choice == "answer" and "?" in answer
     if wanted == "answer":
         return choice == "answer" and bool(answer.strip())
-    if choice not in [wanted, *case["alternates"]] or not valid_arguments(choice, args):
+    if choice not in [wanted, *case.get("alternates", [])] or not valid_arguments(choice, args):
         return False
-    return all(args.get(name) == value
-               for name, value in case.get("expected_arguments", {}).items())
+    expected_arguments = case.get("expected_arguments", {})
+    # A stop is not a successful play (or vice versa), even with the right tool name.
+    if choice == "nabu_web__play_music" and args.get("action", "play") != expected_arguments.get("action", "play"):
+        return False
+    return all(args.get(name) == value for name, value in expected_arguments.items())
 
 def private_jsonl(directory, stem):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -471,16 +486,19 @@ def run(mode, model, timeout, output_dir):
         return 0
     identity = model_identity(model)
     if mode == "smoke":
-        for text, wanted in DEVELOPMENT_SMOKE:
-            response, seconds = chat(model, text, [], tools, timeout)
+        failures = 0
+        for case in DEVELOPMENT_SMOKE:
+            response, seconds = chat(model, case["prompt"], [], tools, timeout)
             message = response.get("message") or {}
             got, args, answer = selection(message)
             raw_calls = message.get("tool_calls") or []
-            correct = (got == wanted and valid_arguments(got, args)
-                       and isinstance(raw_calls, list) and len(raw_calls) <= 1)
-            print(json.dumps({"smoke": wanted, "got": got, "correct": correct,
-                              "tool_call_count": len(raw_calls), "seconds": seconds}))
-        return 0
+            correct = score(case, got, args, answer, raw_calls)
+            failures += not correct
+            print(json.dumps({"smoke": case["expected"], "got": got, "correct": correct,
+                              "tool_call_count": len(raw_calls), "seconds": seconds,
+                              "expected_arguments": case.get("expected_arguments", {}),
+                              "args": args}, ensure_ascii=False))
+        return 1 if failures else 0
     stem = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + model.replace("/", "-").replace(":", "-")
     old_umask = os.umask(0o077)
     try:

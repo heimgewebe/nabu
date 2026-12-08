@@ -46,6 +46,50 @@ class NabuQwenEvalTest(unittest.TestCase):
         self.assertTrue(nabu.valid_arguments("nabu_web__play_music", {}))
         self.assertTrue(nabu.valid_arguments("nabu_web__play_music", {"media_id": "Bakerman"}))
         self.assertFalse(nabu.valid_arguments("nabu_web__play_music", {"media_type": "wrong"}))
+        self.assertFalse(nabu.valid_arguments("nabu_web__play_music", {"action": "delete"}))
+        self.assertFalse(nabu.valid_arguments("nabu_web__play_music", {"action": None}))
+        self.assertFalse(nabu.valid_arguments("nabu_web__play_music", {"unexpected": True}))
+        self.assertTrue(nabu.valid_arguments("nabu_web__play_music", {"action": "stop"}))
+
+    def test_music_action_schema_and_scoring(self):
+        music = next(t["function"] for t in nabu.tool_descriptions()
+                     if t["function"]["name"] == "nabu_web__play_music")
+        self.assertEqual({"type": "string", "enum": ["play", "stop"]},
+                         music["parameters"]["properties"]["action"])
+        self.assertNotIn("action", music["parameters"]["required"])
+        play = next(c for c in nabu.cases() if c["id"] == "music-01")
+        stop = next(c for c in nabu.DEVELOPMENT_SMOKE
+                    if c.get("expected_arguments", {}).get("action") == "stop")
+        self.assertTrue(nabu.score(play, "nabu_web__play_music", {}, ""))
+        self.assertFalse(nabu.score(play, "nabu_web__play_music", {"action": "stop"}, ""))
+        self.assertTrue(nabu.score(stop, "nabu_web__play_music", {"action": "stop"}, ""))
+        self.assertFalse(nabu.score(stop, "nabu_web__play_music", {}, ""))
+
+    def test_smoke_distinguishes_clarification_and_reports_failures(self):
+        def answer(content):
+            return {"message": {"content": content}}, 0.1
+
+        def tool(name, args):
+            return {"message": {"tool_calls": [
+                {"function": {"name": name, "arguments": args}}
+            ]}}, 0.1
+
+        passing = [
+            answer("12"),
+            answer("Welchen Künstler soll ich spielen?"),
+            tool("nabu_web__play_music", {}),
+            tool("nabu_web__play_music", {"media_id": "Nina Simone", "media_type": "artist"}),
+            tool("nabu_web__play_music", {"action": "stop"}),
+            tool("nabu_web__chatgpt", {"question": "Erklärung von Sternen"}),
+        ]
+        for results, expected in ((passing, 0), (passing[:4] + [
+                tool("nabu_web__play_music", {})] + passing[5:], 1)):
+            with self.subTest(expected=expected), \
+                 patch.object(nabu, "model_identity", return_value={"name": nabu.MODEL, "digest": "a" * 64}), \
+                 patch.object(nabu, "chat", side_effect=results) as chat, \
+                 patch("builtins.print"):
+                self.assertEqual(expected, nabu.run("smoke", nabu.MODEL, 30, Path("/unused")))
+                self.assertEqual(len(nabu.DEVELOPMENT_SMOKE), chat.call_count)
 
     def test_reject_wrong_or_missing_arguments(self):
         self.assertFalse(nabu.valid_arguments("nabu_web__search", {"query": ""}))
