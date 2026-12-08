@@ -1,7 +1,7 @@
 # Nabu Assist: wiederherstellbares Sprachprofil
 
 Dies ist die nichtprivate, additive Quelle für den am 24.11.2026 auf dem
-Heim-PC erprobten Assist-Stand. Die sechs Dateien des HA-Custom-Components
+Heim-PC erprobten Assist-Stand. Die allowlist-gebundenen Dateien des HA-Custom-Components
 werden weiterhin über den bestehenden Nabu-Paket-Deploy verwaltet; dieses
 Profil baut **keinen zweiten Deployment-Dienst** auf. Ein Git-Merge aktiviert
 das Profil nicht automatisch.
@@ -44,6 +44,8 @@ behält diese Home-Verzeichnisse; der bloße Fortbestand des Verzeichnisses
 beweist allerdings keine vollständige Wiederherstellbarkeit. Keine vollständige
 `.storage`-Datei, Zugangsdaten, persönliche Gerätealiase, Browserprofile
 oder private Prompts nach Git übernehmen.
+
+Der bestehende Deployment-Check kann mit `--check-all` die installierte Grammatik, die hier versionierten Intent-Handler (Strukturvergleich des vorhandenen Inline-Mappings) und die öffentliche Senderinstallation gemeinsam mit dem Component-Paket prüfen. Unbekannte Includes, nicht lesbare oder mehrdeutige Mappings werden nicht als aktuell gewertet. Private Konfigurationswerte und Schlüsselbytes werden nicht ausgegeben beziehungsweise nicht gelesen. Das ist eine read-only Drift-Diagnose, keine automatische Profilaktivierung und kein Ersatz für die folgende Abnahme.
 
 Bei fehlenden oder abweichenden Profilbestandteilen:
 

@@ -59,6 +59,26 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(commit, COMMIT)
         self.assertEqual(release, self.release)
 
+    def test_pinned_release_additional_files_are_from_exact_store_source(self):
+        store, source, descriptor = self.pinned_fixture()
+        component = source / "nixos/system/nabu"
+        (component / nabu.GRAMMAR).parent.mkdir()
+        (component / nabu.GRAMMAR).write_bytes(b"versioned grammar")
+        commit, result = nabu.load_pinned_release(
+            descriptor, store_root=store, additional_files=nabu.SURFACE_FILES)
+        self.assertEqual(commit, COMMIT)
+        self.assertEqual(result[nabu.GRAMMAR], b"versioned grammar")
+        self.assertIsNone(result[nabu.HANDLERS])
+        self.assertEqual({name: result[name] for name in nabu.FILES}, self.release)
+
+    def test_pinned_release_rejects_symlink_additional_directory(self):
+        store, source, descriptor = self.pinned_fixture()
+        component = source / "nixos/system/nabu"
+        (component / "assist_profile").symlink_to(self.target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink in additional release path"):
+            nabu.load_pinned_release(
+                descriptor, store_root=store, additional_files=nabu.SURFACE_FILES)
+
     def test_pinned_release_rejects_nonstore_source(self):
         store, source, descriptor = self.pinned_fixture()
         descriptor.write_text(json.dumps({"revision": COMMIT, "source": str(self.target)}))
@@ -242,6 +262,153 @@ class DeployTests(unittest.TestCase):
         with self.assertRaises(SyntaxError):
             self.apply()
         self.assertEqual(self.events, [])
+
+
+
+class SurfaceCheckTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.ha = self.root / "ha"
+        self.ha.mkdir()
+        self.grammar = self.ha / "custom_sentences/de/nabu_native_commands.yaml"
+        self.grammar.parent.mkdir(parents=True)
+        self.extension = self.root / "extension"
+        self.extension.mkdir()
+        self.native = self.root / "native.json"
+        source = MODULE.parents[1] / "nixos/system/nabu"
+        self.release = {name: (source / name).read_bytes()
+                        for name in nabu.SURFACE_FILES}
+        self.grammar.write_bytes(self.release[nabu.GRAMMAR])
+        self.config = self.ha / "configuration.yaml"
+        self.config.write_text("unrelated: !secret not_loaded\nintent_script:\n"
+                               + "".join("  " + line + "\n" for line in
+                                         self.release[nabu.HANDLERS].decode().splitlines()))
+        for name, source_name in nabu.SENDER_FILES.items():
+            (self.extension / name).write_bytes(self.release[source_name])
+        (self.extension / "receipt_host.py").chmod(0o700)
+        self.private_paths = [self.extension / "content.js",
+                              self.ha / ".nabu-chatgpt-autosend.key",
+                              self.ha / ".nabu-chatgpt-send-receipts.json"]
+        for path in self.private_paths:
+            path.write_text("synthetic private data that must not be read")
+            path.chmod(0o600)
+        eid = hashlib.sha256(str(self.extension.resolve()).encode()).hexdigest()[:32].translate(
+            str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+        self.native.write_text(json.dumps({
+            "name": "net.heimgewebe.nabu_receipt",
+            "type": "stdio",
+            "path": str(self.extension / "receipt_host.py"),
+            "allowed_origins": ["chrome-extension://" + eid + "/"],
+        }))
+
+    def handlers(self, expected):
+        import subprocess
+        import sys
+        if not expected:
+            return {"source": "unavailable"}
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", nabu.INTENT_PROBE, str(self.config)],
+            input=expected, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True, timeout=20)
+        data = json.loads(result.stdout)
+        self.assertNotIn("not_loaded", result.stdout.decode())
+        self.assertEqual(result.stderr, b"")
+        return data.get("handlers", {"intent_mapping": "unavailable"})
+
+    def check(self):
+        return nabu.check_surfaces(
+            self.release, ha_root=self.ha, extension=self.extension,
+            native_host=self.native, handler_probe=self.handlers)
+
+    def test_current_surfaces_without_reading_private_artifacts(self):
+        from unittest.mock import patch
+        original = nabu.read_file
+        before = {p: p.stat().st_mtime_ns for p in self.private_paths}
+        def guard(path):
+            if path in self.private_paths:
+                self.fail("read-only check must not read private bytes")
+            return original(path)
+        with patch.object(nabu, "read_file", side_effect=guard):
+            result = self.check()
+        self.assertEqual(nabu.all_surface_status([], result), ("current", 0))
+        self.assertEqual(set(result["native_handlers"]),
+                         {"NabuStopMusic", "NabuProjectorDifferentColor",
+                          "NabuPlayRadio", "NabuPlayRelaxedMusic"})
+        self.assertEqual(before, {p: p.stat().st_mtime_ns for p in self.private_paths})
+
+    def test_missing_handler_grammar_and_stale_sender_are_not_current(self):
+        self.grammar.unlink()
+        self.config.write_text("intent_script:\n  NabuPlayRadio:\n    action: incorrect\n")
+        (self.extension / "background.js").write_bytes(b"old version")
+        report = self.check()
+        self.assertEqual(report["native_grammar"], "missing")
+        self.assertEqual(report["native_handlers"]["NabuPlayRadio"], "drift")
+        self.assertEqual(report["native_handlers"]["NabuPlayRelaxedMusic"], "missing")
+        self.assertEqual(report["sender"]["background.js"], "drift")
+        self.assertEqual(nabu.all_surface_status([], report), ("drift", 1))
+
+    def test_unknown_mapping_and_symlink_are_unavailable_not_success(self):
+        self.config.write_text("intent_script: !include private.yaml\n")
+        (self.extension / "background.js").unlink()
+        (self.extension / "background.js").symlink_to(self.private_paths[0])
+        result = self.check()
+        self.assertEqual(result["native_handlers"], {"intent_mapping": "unavailable"})
+        self.assertEqual(result["sender"]["background.js"], "unavailable")
+        self.assertEqual(nabu.all_surface_status([], result), ("unavailable", 2))
+
+    def test_duplicate_handler_keys_are_not_silently_accepted(self):
+        self.config.write_text("intent_script:\n  NabuPlayRadio: {}\n  NabuPlayRadio: {}\n")
+        self.assertEqual(self.check()["native_handlers"], {"intent_mapping": "unavailable"})
+
+    def test_missing_source_and_wrong_native_binding_reported(self):
+        self.release[nabu.GRAMMAR] = None
+        self.native.write_text('{"allowed_origins":["https://example.invalid/"]}')
+        report = self.check()
+        self.assertEqual(report["native_grammar"], "unavailable")
+        self.assertEqual(report["sender"]["native_host_binding"], "drift")
+        self.assertEqual(nabu.all_surface_status([], report), ("unavailable", 2))
+
+    def test_private_permissions_are_checked_without_reading_content(self):
+        self.private_paths[0].chmod(0o644)
+        result = self.check()
+        self.assertEqual(result["sender"]["generated_content_metadata"], "drift")
+        self.assertEqual(nabu.all_surface_status([], result), ("drift", 1))
+
+    def test_package_only_cli_is_unchanged(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        package = {name: b"current" for name in nabu.FILES}
+        with patch.object(nabu, "load_release", return_value=(COMMIT, package)) as load, \
+             patch.object(nabu, "snapshot", return_value=package), \
+             patch.object(nabu, "check_surfaces", side_effect=AssertionError("not a package check")), \
+             redirect_stdout(StringIO()) as out:
+            self.assertEqual(nabu.main(["--check", "--revision", COMMIT]), 0)
+        load.assert_called_once_with(nabu.REPO, COMMIT)
+        self.assertEqual(json.loads(out.getvalue())["status"], "current")
+        self.assertNotIn("surface_checks", json.loads(out.getvalue()))
+
+    def test_all_surface_cli_reports_scope_and_drift_exit(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        package = {name: b"current" for name in nabu.FILES}
+        report = self.check()
+        report["sender"]["background.js"] = "drift"
+        with patch.object(nabu, "load_release", return_value=(COMMIT, package)) as load, \
+             patch.object(nabu, "snapshot", return_value=package), \
+             patch.object(nabu, "check_surfaces", return_value=report), \
+             redirect_stdout(StringIO()) as out:
+            self.assertEqual(nabu.main(["--check-all", "--revision", COMMIT]), 1)
+        load.assert_called_once_with(nabu.REPO, COMMIT, additional_files=nabu.SURFACE_FILES)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["component_status"], "current")
+        self.assertEqual(result["status"], "drift")
+        self.assertEqual(result["drift_fingerprint_scope"], "component only")
+        self.assertIn("private key/content/receipt bytes", result["not_checked"])
 
 
 if __name__ == "__main__":
