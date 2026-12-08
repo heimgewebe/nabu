@@ -10,8 +10,9 @@ Sendspin-Player `Nabu-Musik-MOTU` am MOTU M2. Das tatsächlich erprobte LLM-Werk
 Service-Aufruf, `playing` und einen aktiven PipeWire-Stream zum MOTU M2
 (20. November 2026).
 
-Die Dateien dieses Verzeichnisses sind **Quellkopien** des erprobten Stands,
-nicht die automatisch aus NixOS erzeugte Home-Assistant-Konfiguration.
+Dieses Repository ist die fachliche Quellautorität. Die Host-Integration
+konsumiert einen unveränderlich gepinnten NABU-Release; die Quellen sind
+nicht die private Home-Assistant-Konfiguration.
 Die produktiven Dateien liegen unter
 `~/.local/share/heimgewebe/home-assistant/custom_components/nabu_web/`.
 Home Assistant bindet das gesamte persistente
@@ -25,66 +26,13 @@ eingestellte `llm_hass_api=["assist"]` liegen in **privater Runtime-Konfiguratio
 insbesondere in Home Assistants `.storage`. **Keine dieser Dateien oder
 Zugangsdaten ins öffentliche Git-Repository kopieren.**
 
-## Sendspin und Nix-Garbage-Collection
+## Host-Audio und Recovery
 
-Die Sendspin-User-Unit liegt unter
-`~/.config/systemd/user/heimgewebe-music-sendspin.service`, ihr optionaler
-MOTU-Hotplug-Starter unter `~/.config/systemd/user/heimgewebe-music-sendspin.path`.
-Dieses Verzeichnis enthält die entsprechenden wiederherstellbaren Vorlagen.
-Die öffentlichen Vorlagen verwenden Platzhalter für den lokal ausgewählten
-MOTU-Gerätepfad und die dazugehörige systemd-Geräteunit; sie enthalten keine
-eindeutige Geräte-Seriennummer. Lokale Seriennummern gehören nur in
-private Hostdaten. `python3 nixos/system/tests/test_nabu_public_web.py` prüft
-numerische Loopback-Adressen, private DNS-Antworten und Redirect-Sperren.
-
-Die Unit verwendet **keinen absoluten Nix-Store-Hash** mehr. Ihre PortAudio-Suche
-läuft über den stabilen user-eigenen GC-Root
-`~/.local/state/heim-pc/nabu-portaudio-gcroot/lib`.
-Dessen Symlink wurde am 20. November 2026 durch `nix-store --realise
---add-root` angelegt; `nix-store --query --roots` bestätigte die direkte
-GC-Verwurzelung. Er bleibt bei gewöhnlichem Rebuild/Generationswechsel erhalten,
-solange die User-Daten erhalten bleiben und der Symlink nicht gelöscht wird.
-
-**Wiederherstellung nach einem vollständigen Geräte- oder Store-Verlust:**
-PortAudio aus der passenden Nixpkgs-Version installieren bzw. realisieren;
-anschließend den GC-Root auf die neu vorhandene PortAudio-Store-Closure
-setzen. Ein bloß zurückkopierter Symlink auf einen *fehlenden* Nix-Store-Pfad
-ist kein Recovery-Nachweis. Die vorliegende Unit benötigt eine existierende
-PortAudio-Library unter `nabu-portaudio-gcroot/lib`.
-
-
-## MOTU: pegelbasierter Sprach- und Musikstart
-
-Beide Path-Units starten den jeweiligen langlebigen Audiodienst direkt,
-sobald der ausgewählte MOTU-Gerätepfad existiert. Der frühere
-`PathChanged=/dev/snd/by-id`-Oneshot konnte verspätete USB-Ereignisse
-beim Booten verpassen. Die Mikrofon-Quadlet-Datei hat kein
-`WantedBy=default.target`: Ohne MOTU gibt es keinen wartenden Startjob.
-`BindsTo=` und `After=` binden beide Dienste an dieselbe konkrete systemd-Geräteunit.
-
-Die vier Quellvorlagen unter `nixos/system/nabu/` entsprechen der aktiven
-Hostkonfiguration bis auf die privaten Geräteplatzhalter:
-
-- `heimgewebe-assist-microphone.container.in` →
-  `~/.config/containers/systemd/heimgewebe-assist-microphone.container`
-- `heimgewebe-assist-motu-hotplug.path`, `heimgewebe-music-sendspin.path`
-  und `heimgewebe-music-sendspin.service` → `~/.config/systemd/user/`
-
-Bei Wiederherstellung genau einen vorhandenen `/dev/snd/by-id/usb-MOTU_M2_*`-
-Pfad auswählen; bei Mehrdeutigkeit nicht automatisch irgendein Gerät wählen.
-In allen vier Dateien `@MOTU_DEVICE@` durch dessen Basename und
-`@MOTU_DEVICE_UNIT@` durch die Ausgabe von
-`systemd-escape --path --suffix=device "$pfad"` ersetzen. Lokale Seriennummern
-bleiben in Hostdaten. Dateien nicht ungerendert installieren; vorhandene private
-Audioauswahl und Änderungen vorher prüfen. Der alte Hotplug-Oneshot entfällt.
-
-Nach `systemctl --user daemon-reload` beide Path-Units aktivieren.
-Mit `systemctl --user show heimgewebe-assist-microphone.service -p BindsTo -p After -p WantedBy`
-die exakte Gerätebindung und die fehlende unbedingte default.target-Aktivierung
-prüfen; Sendspin muss an dieselbe Geräteunit gebunden sein. Beim nächsten echten
-Ab-/Anschalten Stopp und Wiederanlauf prüfen. Kein zusätzlicher Timer oder
-Dauerdienst; die bestehende begrenzte PipeWire-Startprüfung bleibt erhalten.
-Ton und Sprachdialog sind separat abzunehmen.
+Die vier MOTU-/Sendspin-Vorlagen, ihre Host-Tests, der private Gerätebezug
+und der PortAudio-GC-Root gehören zur Heim-PC-Integration. Die maßgebliche
+Anleitung steht in
+[Heim-PC: NABU-Host-Integration und Audio-Recovery](https://github.com/heimgewebe/heim-pc/blob/main/docs/nabu-music.md).
+Keine zweite Pflege dieser Host-Vorlagen im NABU-Repository.
 
 ## Browser: öffentliche Ziele ohne zusätzlichen Dienst
 
@@ -230,8 +178,9 @@ oder eines ausgeführten Plugins. Externe Links mit nur `?prompt=` können
 keinen automatischen ChatGPT-Auftrag auslösen. Keine Auslese von Modellantworten,
 keine Chrome-Cookies in Nabu und keine fremde Erweiterung.
 
-Die lokale Installation erfolgt über
-`python3 nixos/system/nabu/setup_chatgpt_sender.py` im Heim-PC-Repo.
+Die lokale Installation auf dem Heim-PC erfolgt über den vorhandenen
+gepinnten Release-Wrapper `nabu-install-sender`. Dieser führt den
+Installer aus der unveränderlichen NABU-Fachquelle aus.
 Sie bewahrt einen privaten Schlüssel in
 `~/.local/share/heimgewebe/home-assistant/.nabu-chatgpt-autosend.key`
 und erstellt die entpackte Chrome-Erweiterung unter
@@ -282,12 +231,13 @@ Quell- und Unit-Tests allein ersetzen weder den frischen HA-Tool-Readback
 noch einen echten Assist- und Authentifizierungsdurchlauf.
 
 **Dateien für den bestehenden persistierten HA-`nabu_web`-Runtimepfad:**
-`__init__.py`, `manifest.json`, `llm.py`, `radio.py`,
-`grabowski_client.py` und `chatgpt_client.py` werden als Package
-zusammen benötigt. `siwc_login.py` bleibt das Host-Loginprogramm und
-muss nicht in Home Assistant importiert werden. Ein Git-Merge allein
-installiert diese Quellen nicht; aktivieren/abnehmen erst über den
-bestehenden Nabu-HA-Runtime-Rollout und Neustart mit Tests.
+Die vollständige versionierte Allowlist des transaktionalen
+`nabu_deploy.py` ist maßgeblich; insbesondere gehören auch die Gedächtnis-
+und Familienmodule zu aktuellen Releases. Keine manuelle Installation
+nur der sechs historischen Component-Dateien. `siwc_login.py` bleibt das
+Host-Loginprogramm und muss nicht in Home Assistant importiert werden.
+Ein Git-Merge allein installiert diese Quellen nicht; den gewünschten
+gepinnten Release prüfen, regulär ausrollen und die Laufzeit abnehmen.
 
 ## Internetradio
 
@@ -299,37 +249,34 @@ festen Stream-URLs. Andere Sender gehen mit `media_type=radio` als Namenssuche
 an das RadioBrowser-Verzeichnis. Songs, Alben und Künstler bleiben bei Qobuz,
 etwa „Radio Ga Ga“ oder Radiohead. `action=stop` stoppt die Wiedergabe.
 
-Der Provider löst seinen API-Host per **SRV-DNS** auf. Die FritzBox beantwortet
-`_api._tcp.radio-browser.info` nicht, deshalb steht im privaten Quadlet
-`heimgewebe-music-assistant.container` nach `DNS=192.168.178.1` zusätzlich
-`DNS=9.9.9.9`. Fehlt dieser Eintrag, lädt RadioBrowser mit einem DNS-Timeout nicht.
-Provider-Eintrag und Quadlet sind Host-Runtime und werden nicht durch Git installiert.
+Der Provider löst seinen API-Host per **SRV-DNS** auf. Die historische
+Heim-PC-DNS-Besonderheit und die private Quadlet-Konfiguration sind in der
+[Host-Recovery-Anleitung](https://github.com/heimgewebe/heim-pc/blob/main/docs/nabu-music.md)
+beschrieben. Vor Änderung den tatsächlich aktiven DNS-Pfad prüfen.
 
 ## Kontrollierte Wiederherstellung
 
-1. Bei fehlender Nabu-Integration Home Assistant stoppen, ausschließlich
-   `__init__.py`, `llm.py`, `radio.py`, `grabowski_client.py`,
-   `chatgpt_client.py` und `manifest.json` in
-   `custom_components/nabu_web/` zurückkopieren und Home Assistant starten.
-   Bestehende Runtime-Konfiguration nicht durch Quellkopien überschreiben.
-2. Falls Audio-Units fehlen: die vier Vorlagen wie oben mit derselben lokalen
-   MOTU-Gerätebindung rendern und installieren; vorher den GC-Root prüfen.
-   Anschließend `systemctl --user daemon-reload` und
-   `systemctl --user enable --now heimgewebe-assist-motu-hotplug.path heimgewebe-music-sendspin.path` ausführen.
-   Sendspin selbst bleibt geräteabhängig und darf den User-Desktop ohne
-   angeschlossenes MOTU nicht blockieren.
-3. `systemctl --user status heimgewebe-homeassistant.service
-   heimgewebe-music-assistant.service heimgewebe-music-sendspin.path`,
-   `nix-store --query --roots "$(readlink -f
-   ~/.local/state/heim-pc/nabu-portaudio-gcroot)"` und
-   `wpctl status` prüfen. Die `nabu_web`-Integration und
-   `llm_hass_api=["assist"]` im produktiven HA bestätigen.
-4. Einen echten Sprachauftrag („Nabu, spiele Bakerman von Laid Back“)
-   prüfen: Music-Assistant-Queue, Playerzustand, PipeWire-MOTU-Ausgabe
-   und **hörbaren Ton** getrennt bewerten. Weder grüner Dienst noch
-   Git-Merge ist allein eine Audio-Endabnahme.
+1. Die private HA-/Music-Assistant-Konfiguration und persistenten Daten
+   aus einer verifizierten Sicherung wiederherstellen. Auf dem Heim-PC
+   den gewünschten unveränderlichen Release über
+   `/etc/heim-pc/nabu-release.json` und `/etc/heim-pc/nabu-source`
+   auswählen bzw. überprüfen.
+2. Paketbestand mit `nabu-deploy --check` prüfen; den erhaltenen
+   Component-Fingerprint und denselben gepinnten Release für
+   `nabu-deploy --apply --expect-drift <fingerprint>` verwenden.
+   Keine private Konfiguration durch eine Quellkopie ersetzen.
+3. Das [Assist-Profil](../nixos/system/nabu/assist_profile/README.md)
+   selektiv abgleichen. `--check-all` unterstützt auf einem entsprechend
+   aktualisierten Release-Wrapper die lesende Gesamtprüfung der
+   Component-Dateien, nativen Handler und öffentlichen Senderdateien.
+   Bei Bedarf den bestehenden Sender-Installer verwenden; die geladene
+   Browser-Erweiterung gesondert prüfen.
+4. Host-Audio- und Hotplug-Wiederherstellung nach der
+   [Host-Recovery-Anleitung](https://github.com/heimgewebe/heim-pc/blob/main/docs/nabu-music.md).
+   Home Assistant, Music Assistant und den tatsächlichen MOTU-Pfad
+   prüfen. Einen authentifizierten Sprachauftrag und seine Gerätewirkung
+   separat abnehmen: Queue/Playerzustand, Audiostream und hörbare Ausgabe
+   sind unterschiedliche Nachweise.
 
-Die vollständige Nutzerumgebung wird durch den bestehenden
-`restic-backups-heim-pc`-Plan grundsätzlich unter `/home/alex`
-erfasst. Private Ausschlusslisten und frische Restore-Proben sind
-gesondert zu prüfen; die Git-Dateien allein ersetzen kein Backup.
+Git, Dienst-Health und installierte Dateigleichheit ersetzen weder die
+Nutzerabnahme noch die Wiederherstellung privater Daten.
