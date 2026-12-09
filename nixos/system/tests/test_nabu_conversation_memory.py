@@ -179,6 +179,34 @@ class ConversationMemoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.search_memories(owner="owner-A", limit=True)
 
+    def test_named_forget_resolves_spoken_separators_without_touching_history(self):
+        self.put()
+        self.save(topic="nabu_testwort", value="Synthetic marker", source_turn_id="turn-1")
+        other = self.save(owner="owner-B", topic="NABU-Testwort", value="Foreign")
+        unrelated = self.save(topic="NABU", value="Keep")
+        self.assertEqual(self.store.forget_named_memory(owner="owner-A", topic="NABU-Testwort"),
+                         "deleted")
+        self.assertIsNone(self.store.get_memory(owner="owner-A", topic="nabu_testwort"))
+        self.assertEqual(self.store.get_memory(owner="owner-B", topic="NABU-Testwort"), other)
+        self.assertEqual(self.store.get_memory(owner="owner-A", topic="NABU"), unrelated)
+        self.assertEqual(len(self.read()), 1)
+        self.assertEqual(self.store.forget_named_memory(owner="owner-A", topic="NABU Testwort"),
+                         "missing")
+
+    def test_named_forget_denies_collisions_even_for_exact_key(self):
+        self.save(topic="NABU-Testwort", value="First")
+        self.save(topic="nabu_testwort", value="Second")
+        self.assertEqual(self.store.forget_named_memory(owner="owner-A", topic="NABU-Testwort"),
+                         "ambiguous")
+        self.assertEqual(len(self.store.search_memories(owner="owner-A")), 2)
+        self.assertEqual(self.store.forget_named_memory(owner="owner-B", topic="NABU-Testwort"),
+                         "missing")
+        self.assertEqual(self.store.forget_named_memory(owner="owner-A", topic="Testwort"),
+                         "missing")
+        for topic in ("", "___", "x" * 161):
+            with self.assertRaises(ValueError):
+                self.store.forget_named_memory(owner="owner-A", topic=topic)
+
     def test_private_storage_and_symlink(self):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         symlink = self.path.with_name("link.sqlite3")

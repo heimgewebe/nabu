@@ -310,6 +310,38 @@ class ConversationMemory:
                 (owner, text, text, text, limit)).fetchall()
             return [dict(row, provenance="owner_assertion") for row in rows]
 
+    def forget_named_memory(self, *, owner: str, topic: str) -> str:
+        """Delete one explicitly named memory, never a partial/fuzzy match.
+
+        Resolve spoken space/hyphen/underscore variants inside the same
+        write transaction. Even an exact key must not hide an ambiguous
+        equivalent topic. No model or caller needs to relay a row version.
+        """
+        owner = _identifier(owner)
+        _, key = _topic(topic)
+
+        def spoken_key(value):
+            return re.sub(r"[-_\s]+", " ", value).strip()
+
+        requested = spoken_key(key)
+        if not requested:
+            raise ValueError("invalid named memory topic")
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT topic_key,version FROM personal_memory WHERE owner=?",
+                (owner,)).fetchall()
+            matches = [row for row in rows if spoken_key(row["topic_key"]) == requested]
+            if not matches:
+                return "missing"
+            if len(matches) != 1:
+                return "ambiguous"
+            row = matches[0]
+            deleted = db.execute(
+                "DELETE FROM personal_memory WHERE owner=? AND topic_key=? AND version=?",
+                (owner, row["topic_key"], row["version"])).rowcount
+            return "deleted" if deleted == 1 else "conflict"
+
     def delete_memory(self, *, owner: str, topic: str, expected_version: str) -> bool:
         owner = _identifier(owner)
         _, key = _topic(topic)
