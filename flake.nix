@@ -12,8 +12,10 @@
         inherit revision;
       };
     in {
-      packages.${system}.nabu = package;
-      packages.${system}.default = package;
+      packages.${system} = {
+        nabu = package;
+        default = package;
+      };
       checks.${system}.release = pkgs.runCommand "nabu-native-release-check" {
         nativeBuildInputs = [ pkgs.python3 ];
       } ''
