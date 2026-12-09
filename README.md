@@ -32,6 +32,46 @@ Das bestehende `scripts/nabu_deploy.py` ist das transaktionale Deployment-Werkze
 
 Für einen konsistenten installierten Bestand zusätzlich `python3 scripts/nabu_deploy.py --check-all --revision <merged-commit>` ausführen (Git-Checkout) beziehungsweise `nabu-deploy --check-all`, sobald der Host-Wrapper den neuen Stand enthält. Der bisherige `--check` und sein Drift-Fingerprint betreffen unverändert nur das transaktional ausrollbare Component-Paket. Die Gesamtprüfung liest zusätzlich native Grammatik, die versionierten Handler im vorhandenen `intent_script:`-Mapping, öffentliche Senderdateien und die Metadaten privater Senderdateien. Exitcode 0 bedeutet Übereinstimmung in diesem begrenzten Umfang, 1 Abweichung/fehlende Installation, 2 nicht prüfbarer Zustand. Sie verändert weder Konfiguration noch Dienste. Keine Auflösung von privaten YAML-Includes, keine Schlüssel-/generierten Content-/Receipt-Inhalte, keine Aussage über geladenes Chrome-Addon, Modellkonfiguration, authentifizierten Dialog oder Audio-/Gerätewirkung.
 
+### Unabhängige native Anwendungsrelease-Auswahl
+
+Das eigenständige Nix-Paket enthält die bestehenden Kommandos
+`nabu-deploy`, `nabu-install-sender` und `nabu-eval` sowie genau einen
+unveränderlichen Quellstand und Release-Deskriptor. Es benötigt weder eine
+neue NixOS-Systemgeneration noch einen zusätzlichen Dienst oder Agenten.
+Die native Paketprüfung `nix flake check` verwendet ein isoliertes
+temporäres HOME; sie startet keinen produktiven Home Assistant.
+
+Auf dem Heim-PC hat das vorhandene Benutzerprofil Vorrang vor den
+systemweiten Kommandos. Nach überprüfter Integration auf dem geschützten
+Hauptzweig:
+
+```sh
+nix profile add 'github:heimgewebe/nabu/main#nabu'
+# Spätere Aktualisierung ausschließlich dieses Profilelements:
+nix profile upgrade nabu
+nabu-deploy --check-all
+```
+
+Der native Nix-Profilmanager löst den beweglichen Hauptzweig in einen
+unveränderlichen Commit und Store-Pfad auf. Maßgeblich für die ausgewählte
+Version sind `~/.nix-profile/share/nabu/release.json` und
+`~/.nix-profile/share/nabu/source`, nicht die aktuelle Git-Working-Copy.
+Vor einer Anwendung die tatsächlich ausgewählte Revision und deren
+Integrations-/CI-Stand prüfen. Eine Profilaktualisierung allein
+ändert **keine** persistenten HA-Component-Dateien, private Konfiguration,
+Browser-Erweiterung oder laufende Dienste. Erst die bestehende
+transaktionale Paket-Anwendung mit `--expect-drift` übernimmt
+Component-Änderungen; Sprachprofil und Sender bleiben separat abzunehmen.
+
+Die Systemgeneration behält ihre gepinnte, unveränderliche Rückfallquelle.
+`nix profile remove nabu` entfernt nur dieses Profilelement und gibt
+die systemweiten Wrapper wieder frei (deren Release erneut prüfen).
+Das ersetzt weder eine Rückanwendung des alten Component-Pakets noch
+eine gegebenenfalls nötige kompatible Konfigurationswiederherstellung.
+Eine native Profil-Rückrollaktion betrifft die gesamte jeweilige
+Profilgeneration; deshalb nicht blind andere Benutzerpakete zurückrollen.
+Es wird kein automatischer Update-Timer eingeführt.
+
 Fachliche Dokumentation: [Musik](docs/nabu-music.md), [Modell-Evaluation](docs/nabu-qwen-finetuning-plan.md), [Assist-Profil](nixos/system/nabu/assist_profile/README.md).
 ### Optionales Gesprächsgedächtnis
 
