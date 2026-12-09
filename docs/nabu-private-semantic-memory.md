@@ -20,10 +20,26 @@ Aufträge aus Erinnerungen ableiten. Korrektur und Löschen verlangen das
 exakte Thema und die aktuelle Version aus der Suche. Die Registrierung
 des Werkzeugs und sein Aufruf nutzen denselben authentifizierten HA-Kontext.
 
-Die Integration erkennt Bedeutung statt fest vorgegebener Formulierungen.
-ASR und Modell können weiterhin irren. Erfolg nur nach bestätigtem
-Werkzeugresultat melden. Automatische Ableitung neuer Erinnerungen aus
-beliebigen Gesprächen ist noch nicht implementiert.
+Die normale Modellwahl bleibt für freie Formulierungen erhalten.
+Bei einem klar benannten persönlichen Löschauftrag wie „Vergiss mein
+NABU-Testwort“ übernimmt der vorhandene private Assist-Pfad die
+Ausführung direkt, vor dem allgemeinen Agenten-ChatLog. Der authentifizierte
+Benutzer, die freigegebene lokale Pipeline, die ChatSession und die
+Satelliten-/TTS-Grenzen bleiben maßgeblich. Leerzeichen, Bindestrich und
+Unterstrich gelten bei dieser Themenauflösung als gleichwertig.
+Der Speicher löst ausschließlich einen eindeutigen Themenbezug im eigenen
+Konto innerhalb derselben SQLite-Schreibtransaktion auf und löscht genau
+diesen Eintrag. Keine Teiltreffer, keine Sammellöschung; bei Kollision,
+fehlendem Thema oder Fehler keine Löschbestätigung. Nur eine erfolgreiche
+Mutation erzeugt die bestätigende Antwort. Der private Löschdialog wird
+nicht erneut als Gesprächsbeitrag erfasst. Kein zusätzlicher Sprachmodus,
+keine neue Pipeline oder Datenbank.
+
+Bei anderen Formulierungen können ASR und Modell weiterhin irren;
+das Werkzeug verlangt dort weiterhin Thema und aktuelle Version.
+Erfolg darf nur nach bestätigtem Werkzeugresultat gemeldet werden.
+Automatische Ableitung neuer Erinnerungen aus beliebigen Gesprächen
+ist noch nicht implementiert.
 
 ## Systemseitige Grenzen
 
@@ -119,7 +135,12 @@ noch nicht abgeschlossenen Aufruf sind an tatsächlichen HA-Objekten
 getestet. Schnelle Unit-Tests ergänzen Argument-, Versions-,
 Ablehnungs- und Parallelitätsregressionen. Eine frische Unterhaltung
 bleibt für gewöhnliche externe Anfragen verfügbar. Der Test verwendet synthetische
-Daten und keinen produktiven Modellaufruf oder Mikrofonpfad. Die
+Daten und keinen produktiven Modellaufruf oder Mikrofonpfad. Der reale authentifizierte
+Assist-WebSocket-Test prüft zusätzlich den benannten Löschweg mit
+Trennzeichenvarianten, fremdem Konto, unzulässigem Agenten, Kollision,
+fehlendem Eintrag und unveränderter Gesprächshistorie. Für diese Probe
+wird ausschließlich der lokale Agentenname in der isolierten Testinstanz
+an deren vorhandenen nativen Agenten gebunden. Die
 natürliche Modellwahl des Werkzeugs, lokale Audioverarbeitung und
 autorisierte produktive Sprachabnahme sind getrennt nachzuweisen.
 

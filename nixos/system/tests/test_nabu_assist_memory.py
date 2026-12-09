@@ -411,9 +411,24 @@ class BriefingContractTest(unittest.TestCase):
 
 
 class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
+    def test_native_named_forget_is_narrow(self):
+        for phrase in ("Vergiss mein NABU-Testwort.", "Bitte vergiss mein NABU Testwort!",
+                       "Lösche meine Erinnerung an NABU_Testwort"):
+            self.assertIsNotNone(memory._native_forget_topic(phrase))
+        self.assertEqual(memory._native_forget_topic("Vergiss mein NABU-Testwort."),
+                         "NABU-Testwort")
+        for phrase in ("Vergiss nicht mein Testwort", "Vergiss mein Testwort nicht",
+                       "Vergiss mein Testwort und meine Adresse", "Vergiss alles",
+                       "Vergiss meine Erinnerungen?", "Sag: Vergiss mein Testwort",
+                       'Er sagte "Vergiss mein Testwort"', "Vergiss mein " + "x" * 161):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(memory._native_forget_topic(phrase))
+
+
     async def test_private_recall_is_not_given_to_any_agent_or_chat_log(self):
         hass = object()
         build = AsyncMock(return_value={"speech": "PRIVATE-ALICE"})
+        forget = AsyncMock(return_value="deleted")
         delegated = []
         events = []
         session_owner = "alice"
@@ -457,15 +472,19 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         policy = memory.CapturePolicy(frozenset({"alice"}), frozenset({"nabu"}), True,
                                       frozenset({"tts.piper"}), True)
         with patch.dict(sys.modules, modules):
-            self.assertTrue(memory.install_private_recall(hass, policy, build))
+            self.assertTrue(memory.install_private_recall(hass, policy, build, forget_named=forget))
             self.assertFalse(memory.install_private_recall(hass, policy, build))
         async def invoke(owner="alice", pipeline="nabu", satellite=None, end="intent",
-                         engine="tts.piper", text="Privates Gesprächsbriefing"):
+                         engine="tts.piper", text="Privates Gesprächsbriefing",
+                         agent=memory.LOCAL_MEMORY_AGENT, stt=memory.LOCAL_MEMORY_STT,
+                         device=None):
             proc = Processor()
             proc.host = types.SimpleNamespace(
                 hass=hass, context=types.SimpleNamespace(user_id=owner), satellite_id=satellite,
-                device_id=None, end_stage=end, process_event=events.append,
-                pipeline=types.SimpleNamespace(id=pipeline, tts_engine=engine, conversation_language="de"))
+                device_id=device, end_stage=end, process_event=events.append,
+                pipeline=types.SimpleNamespace(id=pipeline, tts_engine=engine,
+                                               conversation_language="de",
+                                               conversation_engine=agent, stt_engine=stt))
             return await proc.recognize_intent(text, "session", None)
 
         for changes in ({"owner": None}, {"owner": "bob"}, {"pipeline": "other"},
@@ -487,6 +506,33 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delegated, ["normale Frage"])
         for text in ("Was weißt du über Lernen?", "Merke dir, dass Bilder helfen."):
             self.assertEqual(await invoke(text=text), ("ordinary response", False))
+        self.assertEqual(delegated, ["normale Frage", "Was weißt du über Lernen?", "Merke dir, dass Bilder helfen."])
+
+        command = "Vergiss mein NABU-Testwort."
+        for changes in ({"owner": None}, {"owner": "bob"}, {"pipeline": "other"},
+                        {"satellite": "shared"}, {"end": "tts", "engine": "tts.cloud"},
+                        {"agent": "conversation.other"}, {"stt": "stt.cloud"}):
+            self.assertNotIn("wurde gelöscht", (await invoke(text=command, **changes))[0])
+        session_owner = "bob"
+        self.assertNotIn("wurde gelöscht", (await invoke(text=command))[0])
+        session_owner = "alice"
+        active_log = object()
+        self.assertNotIn("wurde gelöscht", (await invoke(text=command))[0])
+        active_log = None
+        registry = types.SimpleNamespace(async_get=lambda _: object(),
+                                         async_entries_for_device=lambda *_: [
+                                             types.SimpleNamespace(entity_id="assist_satellite.shared")])
+        with patch.dict(sys.modules, {"homeassistant.helpers": types.SimpleNamespace(entity_registry=registry)}):
+            self.assertNotIn("wurde gelöscht", (await invoke(text=command, device="shared"))[0])
+        forget.assert_not_awaited()
+        self.assertEqual(await invoke(text=command), ("Die persönliche Erinnerung wurde gelöscht.", False))
+        forget.assert_awaited_once_with("alice", "NABU-Testwort")
+        self.assertEqual(events[-2][1]["engine"], memory.PRIVATE_FORGET_ENGINE)
+        for status in ("missing", "ambiguous", "conflict"):
+            forget.return_value = status
+            self.assertNotIn("wurde gelöscht", (await invoke(text=command))[0])
+        forget.side_effect = RuntimeError("private synthetic exception")
+        self.assertNotIn("wurde gelöscht", (await invoke(text=command))[0])
         self.assertEqual(delegated, ["normale Frage", "Was weißt du über Lernen?", "Merke dir, dass Bilder helfen."])
 
     def test_memory_access_uses_existing_local_agent_and_account(self):

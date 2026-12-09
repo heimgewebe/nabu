@@ -226,6 +226,41 @@ async def main():
                     assert await personal() == []
                     assert (await memory('search', text='Lernen'))['memories'] == []
                     await assert_unchanged(row)
+                    # Reproduce the observed spoken separator/false-confirmation
+                    # case through the real authenticated Assist websocket.
+                    from custom_components.nabu_web import assist_memory as memory_route
+                    status, created = await service(tokens[0], 'personal_memory_put',
+                        {'topic': 'nabu_testwort', 'value': 'Synthetic marker',
+                         'expected_version': None})
+                    assert status == 200 and created['saved']
+                    expected = await personal()
+                    command = 'Vergiss mein NABU-Testwort.'
+                    # The actual production agent is absent in this network-isolated
+                    # HA. Only the test temporarily declares its native agent local;
+                    # the unmodified production route must deny that agent.
+                    assert 'wurde gelöscht' not in await say(tokens[0], command)
+                    await assert_personal(expected)
+                    with patch.object(memory_route, 'LOCAL_MEMORY_AGENT', pipe.conversation_engine):
+                        assert 'wurde gelöscht' not in await say(tokens[1], command)
+                        await assert_personal(expected)
+                        status, collision = await service(tokens[0], 'personal_memory_put',
+                            {'topic': 'NABU-Testwort', 'value': 'Second synthetic marker',
+                             'expected_version': None})
+                        assert status == 200 and collision['saved']
+                        both = await personal()
+                        assert len(both) == 2
+                        assert 'nichts gelöscht' in await say(tokens[0], command)
+                        await assert_personal(both)
+                        status, removed = await service(tokens[0], 'personal_memory_delete',
+                            {'topic': collision['memory']['topic'],
+                             'expected_version': collision['memory']['version']})
+                        assert status == 200 and removed['deleted']
+                        await assert_personal(expected)
+                        assert await say(tokens[0], command) == 'Die persönliche Erinnerung wurde gelöscht.'
+                        await assert_personal([])
+                        assert 'keine persönliche Erinnerung' in await say(tokens[0], command)
+                    await assert_unchanged(row)
+                    print('PASS real authenticated named forget, collision/foreign/agent denial, no false success or recapture', flush=True)
                     print('PASS personal memory persists and is deletable after independent restart', flush=True)
                     status, deleted = await service(tokens[0], 'delete_conversation_turn', {'turn_id': row['turn_id']})
                     assert status == 200 and deleted['deleted'] is True

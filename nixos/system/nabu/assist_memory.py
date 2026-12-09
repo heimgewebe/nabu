@@ -17,7 +17,7 @@ import json
 import re
 from zoneinfo import ZoneInfo
 
-from .conversation_memory import ConversationMemory, MAX_TEXT
+from .conversation_memory import ConversationMemory, MAX_TEXT, MAX_MEMORY_TOPIC
 from .family_read import FAMILY_READ, FAMILY_ENGINE, native_family_query, speech as family_speech
 
 _LOGGER = logging.getLogger(__name__)
@@ -26,6 +26,7 @@ MEMORY_TOOL_POLICY = "nabu_web.personal_memory_policy"
 LOCAL_MEMORY_AGENT = "conversation.nabu_ki_lokal"
 LOCAL_MEMORY_STT = "stt.faster_whisper"
 LOCAL_MEMORY_TTS = "tts.piper"
+PRIVATE_FORGET_ENGINE = "nabu_private_forget"
 MAX_PENDING = 128
 MAX_WRITES = 128
 BRIEFING_MAX_TURNS = 100
@@ -53,6 +54,24 @@ def _native_briefing_days(text):
     if not isinstance(text, str):
         return None
     return _NATIVE_BRIEFING_PHRASES.get(" ".join(text.casefold().split()).rstrip("?!."))
+
+
+def _native_forget_topic(text):
+    """Recognize only direct, explicitly personal, single-topic commands."""
+    if not isinstance(text, str) or len(text) > MAX_MEMORY_TOPIC + 50:
+        return None
+    match = re.fullmatch(
+        r"(?:bitte )?(?:vergiss (?:meine erinnerung an|die erinnerung an|mein(?:e[nmsr]?)?)"
+        r"|lösche (?:meine erinnerung an|die erinnerung an)) (.+?)[.!]?",
+        " ".join(text.split()), flags=re.IGNORECASE)
+    if not match:
+        return None
+    topic = match.group(1).strip()
+    if (len(topic) > MAX_MEMORY_TOPIC or not re.fullmatch(r"[\w -]+", topic)
+            or not any(c.isalnum() for c in topic)
+            or set(re.findall(r"[^\W_]+", topic.casefold())) & {"nicht", "und", "oder", "alles", "alle"}):
+        return None
+    return topic
 
 
 def _identity(value):
@@ -190,7 +209,7 @@ class AssistCapture:
                 return None
             conversation_id, text = data.get("conversation_id"), data.get("intent_input")
             if (not _identity(conversation_id) or not _text(text)
-                    or data.get("engine") == FAMILY_ENGINE
+                    or data.get("engine") in (FAMILY_ENGINE, PRIVATE_FORGET_ENGINE)
                     or (self.policy.native_briefings and _native_briefing_days(text) is not None)):
                 self.pending.pop(run_id, None)
                 return None
@@ -455,8 +474,9 @@ async def _semantic_briefing(model, evidence):
     return _excerpt(message["content"], BRIEFING_MAX_SPEECH)
 
 
-def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False):
-    """Intercept explicit recall before HA enters the shared conversation log.
+def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False,
+                           forget_named=None):
+    """Intercept explicit private recall or named deletion before the agent log.
 
     Do not register an IntentTool or append the answer to any agent chat log.
     The actual pipeline still delivers the result via its normal event/TTS path.
@@ -489,13 +509,20 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         family = getattr(hass, "data", {}).get(FAMILY_READ)
         family_query = native_family_query(intent_input) if family is not None else None
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
-        if host.hass is not hass or (days is None and family_query is None):
+        forget_topic = (_native_forget_topic(intent_input)
+                        if policy is not None and policy.semantic_memory and forget_named is not None
+                        else None)
+        if host.hass is not hass or (days is None and family_query is None and forget_topic is None):
             return await original(self, intent_input, conversation_id,
                                   conversation_extra_system_prompt)
 
-        # Never pass a recognized recall to the general agent, even on denial.
+        # A recognized private command never falls through to the model,
+        # including a denied or unsuccessful deletion.
         speech = ("Familiengewebe ist in dieser Assist-Sitzung nicht verfügbar."
-                  if family_query is not None else "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
+                  if family_query is not None else
+                  "Das persönliche Gedächtnis ist in dieser Assist-Sitzung nicht verfügbar."
+                  if forget_topic is not None else
+                  "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
         active_policy = family[0] if family_query is not None else policy
         tts_engines = active_policy.tts_engines if family_query is not None else policy.briefing_tts_engines
         owner = host.context.user_id
@@ -509,15 +536,28 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                 # Preserve HA's normal ownership check before retrieving anything.
                 with async_get_chat_session(hass, conversation_id, context=host.context) as session:
                     if session.user_id == owner and session.conversation_id == conversation_id:
-                        if family_query is not None:
-                            # Also deny registered satellite devices even if the
-                            # incoming run did not supply satellite_id.
+                        if family_query is not None or forget_topic is not None:
+                            # Deny registered shared satellites even without satellite_id.
                             if host.device_id is not None:
                                 from homeassistant.helpers import entity_registry as er
                                 if any(e.entity_id.startswith("assist_satellite.")
                                        for e in er.async_entries_for_device(er.async_get(hass), host.device_id)):
                                     raise ValueError("shared satellite")
+                        if family_query is not None:
                             speech = family_speech(await family[1](owner, *family_query))
+                        elif forget_topic is not None:
+                            # Only the approved ordinary local assistant can
+                            # execute the private named deletion.
+                            if (host.pipeline.conversation_engine != LOCAL_MEMORY_AGENT
+                                    or not memory_routes_local(policy, [host.pipeline])):
+                                raise ValueError("unapproved memory route")
+                            status = await forget_named(owner, forget_topic)
+                            speech = {
+                                "deleted": "Die persönliche Erinnerung wurde gelöscht.",
+                                "missing": "Ich finde keine persönliche Erinnerung mit genau diesem Thema.",
+                                "ambiguous": "Das Thema ist nicht eindeutig. Ich habe nichts gelöscht.",
+                                "conflict": "Die Löschung wurde nicht bestätigt.",
+                            }[status]
                         else:
                             result = await build_briefing(owner, {"days": days})
                             speech = result["speech"]
@@ -528,7 +568,8 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         # No chat-log delta or continued-conversation agent is emitted. The
         # normal processor sends the returned speech to TTS, if requested.
         host.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
-            "engine": FAMILY_ENGINE if family_query is not None else "nabu_private_recall",
+            "engine": (FAMILY_ENGINE if family_query is not None else
+                       PRIVATE_FORGET_ENGINE if forget_topic is not None else "nabu_private_recall"),
             "language": host.pipeline.conversation_language,
             "intent_input": intent_input, "conversation_id": conversation_id,
             "device_id": host.device_id, "satellite_id": host.satellite_id,
@@ -725,11 +766,14 @@ async def async_setup_memory(hass, config):
     hass.services.async_register("nabu_web", "delete_conversation_turn", delete_turn,
                                  supports_response=SupportsResponse.ONLY)
     capture_active = install_capture(hass, store, policy)
-    if capture_active and policy.native_briefings:
-        installed = install_private_recall(hass, policy, build_briefing)
-        private_recall_active = installed
+    if capture_active and (policy.native_briefings or policy.semantic_memory):
+        async def forget_named(owner, topic):
+            return await hass.async_add_executor_job(
+                lambda: store.forget_named_memory(owner=owner, topic=topic))
+        installed = install_private_recall(hass, policy, build_briefing, forget_named=forget_named)
+        private_recall_active = installed and policy.native_briefings
         if not installed:
-            _LOGGER.warning("NABU memory: private speech recall unavailable; use authenticated service")
+            _LOGGER.warning("NABU memory: private Assist route unavailable; use authenticated service")
     if not capture_active:
         _LOGGER.warning("NABU memory: unsupported HA capture contract; history remains accessible")
         return False
