@@ -109,6 +109,42 @@ def register_capability_aware_light_intent(hass: HomeAssistant) -> bool:
     return True
 
 
+def register_native_clock_intents() -> bool:
+    """Retain HA's own local date/time handlers for a control-capable agent.
+
+    HA 2026.11.2 filters these two read-only intents out of the native
+    fallback when an LLM has device-control tools. Use the existing grammar,
+    handler and response localization, not a second clock or sentence set.
+    No change to device/action routing, authorization or conversation context.
+    """
+    try:
+        from homeassistant.const import __version__ as ha_version
+        from homeassistant.components.assist_pipeline import default_pipeline
+        if ha_version != "2026.11.2":
+            return False
+        original = default_pipeline._async_local_fallback_intent_filter
+        if getattr(original, "_nabu_native_clock_intents", False):
+            return True
+        if (original.__module__ != default_pipeline.__name__
+                or original.__name__ != "_async_local_fallback_intent_filter"
+                # Do not evaluate Python 3.14 lazy type-only annotations.
+                or original.__code__.co_argcount != 1
+                or original.__code__.co_kwonlyargcount != 0
+                or original.__code__.co_varnames[:1] != ("result",)):
+            return False
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+
+    def clock_filter(result):
+        return (result.intent.name in (
+            intent.INTENT_GET_CURRENT_TIME, intent.INTENT_GET_CURRENT_DATE
+        ) or original(result))
+
+    clock_filter._nabu_native_clock_intents = True
+    default_pipeline._async_local_fallback_intent_filter = clock_filter
+    return True
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     @callback
     def register_after_start(started_hass):
@@ -116,6 +152,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             _LOGGER.warning("Nabu: compatible HassLightSet handler not found; capability guard not installed")
 
     async_at_started(hass, register_after_start)
+    if not register_native_clock_intents():
+        _LOGGER.warning("Nabu: compatible native clock intent filter not found; original routing retained")
     options = config.get("nabu_web")
     if isinstance(options, dict) and "memory" in options:
         try:

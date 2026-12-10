@@ -242,6 +242,16 @@ class NabuQwenEvalTest(unittest.TestCase):
         self.assertNotIn("num_predict", payload["options"])
         self.assertEqual(1, payload["messages"][0]["content"].count(addendum))
 
+    def test_explicit_thinking_override_does_not_change_default(self):
+        with patch.object(nabu, "http_json", return_value={}) as request:
+            nabu.chat(nabu.MODEL, "Test", [], [], 30, think=False)
+            self.assertIs(request.call_args.args[1]["think"], False)
+            nabu.chat(nabu.MODEL, "Test", [], [], 30)
+            self.assertEqual(nabu.THINK, request.call_args.args[1]["think"])
+        with patch("builtins.print") as output:
+            self.assertEqual(0, nabu.run("check", nabu.MODEL, 95, Path("/unused"), think=False))
+            self.assertIs(json.loads(output.call_args.args[0])["think"], False)
+
     def test_unrequested_chatgpt_handoff_is_critical(self):
         case = next(x for x in nabu.cases() if x["id"] == "answer-01")
         message = {"tool_calls": [

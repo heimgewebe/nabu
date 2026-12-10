@@ -32,6 +32,12 @@ das Profil nicht automatisch.
   `ACTION_DONE` und einem statischen Erfolgstext führen. Deshalb keine
   Erfolgsaussage bei fehlender oder negativer Ergebnisrückgabe; `ACTION_DONE`
   allein ist kein Nachweis für eine physische Aktion.
+- Die Component ergänzt ausschließlich unter HA 2026.11.2 den nativen
+  Fallback-Filter um die vorhandenen lesenden Uhrzeit-/Datumsintents.
+  Die HA-Grammatik und Handler bleiben maßgeblich; andere Intents behalten
+  ihre bisherige Filterentscheidung. Bei abweichendem HA-Vertrag bleibt
+  der ursprüngliche Pfad erhalten. Die echte deutsche Assist-Pipeline
+  muss nach Aktivierung Uhrzeit und Datum ohne Modellaufruf beantworten.
 - `prompt-addendum.txt`: zusätzliche Regel für kompakte Werkzeugentscheidungen
   und frische Grabowski-Auftragsstatusabfragen. Sie wird einmal an den
   vorhandenen privaten Nabu-Systemprompt angefügt, nicht statt seiner geladen.
@@ -147,6 +153,9 @@ die Wiederherstellungsanleitung, keine automatische Rollout-Garantie.
 offline; `--smoke` bzw. `--run` verwendet Modell, Thinking, Kontext und
 Keepalive aus diesem Profil sowie den öffentlichen Toolprompt und das Addendum.
 Ein explizites `--model` wählt weiterhin einen Vergleichskandidaten.
+`--think` und `--no-think` überschreiben Thinking ausschließlich für den
+jeweiligen Eval-Lauf; der Profilstandard bleibt unverändert. Der Smoke
+weist Modell-Digest, Thinking und Ladezeit aus.
 Der Eval nutzt einen synthetischen Basisprompt, Temperatur 0 und keine
 privaten HA-Prompts oder realen Geräte-Schemas. Er führt keine Werkzeuge aus.
 Er ist deshalb ein reproduzierbarer Routingtest, **keine** Assist-Endabnahme.

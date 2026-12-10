@@ -41,15 +41,17 @@ neue NixOS-Systemgeneration noch einen zusätzlichen Dienst oder Agenten.
 Die native Paketprüfung `nix flake check` verwendet ein isoliertes
 temporäres HOME; sie startet keinen produktiven Home Assistant.
 
-Auf dem Heim-PC hat das vorhandene Benutzerprofil Vorrang vor den
-systemweiten Kommandos. Nach überprüfter Integration auf dem geschützten
+Im interaktiven Heim-PC-Benutzerkontext hat das vorhandene Benutzerprofil
+Vorrang vor den systemweiten Kommandos. Ausführungskontexte mit abweichendem
+PATH (insbesondere Operator-Aufrufe) müssen die ausgewählte Profilversion
+explizit über `~/.nix-profile/bin/nabu-deploy` adressieren. Nach überprüfter Integration auf dem geschützten
 Hauptzweig:
 
 ```sh
 nix profile add 'github:heimgewebe/nabu/main#nabu'
 # Spätere Aktualisierung ausschließlich dieses Profilelements:
 nix profile upgrade nabu
-nabu-deploy --check-all
+~/.nix-profile/bin/nabu-deploy --check-all
 ```
 
 Der native Nix-Profilmanager löst den beweglichen Hauptzweig in einen

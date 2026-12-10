@@ -63,6 +63,7 @@ class LightCapabilitiesTests(IsolatedAsyncioTestCase):
         self.handlers = [self.original]
         self.register = mock.Mock(side_effect=lambda hass, handler: self.handlers.__setitem__(0, handler))
         fake_intent = SimpleNamespace(
+            INTENT_GET_CURRENT_TIME="HassGetCurrentTime", INTENT_GET_CURRENT_DATE="HassGetCurrentDate",
             ServiceIntentHandler=Handler, async_get=lambda hass: self.handlers,
             async_register=self.register,
             IntentResponseErrorCode=SimpleNamespace(FAILED_TO_HANDLE="failed_to_handle"),
@@ -166,6 +167,35 @@ class LightCapabilitiesTests(IsolatedAsyncioTestCase):
         self.assertIs(self.handlers[0], self.original)
         self.on_started.call_args.args[1](self.hass)
         self.assertIsInstance(self.handlers[0], self.module.CapabilityAwareLightSet)
+
+    def test_native_clock_filter_is_narrow_version_bound_and_idempotent(self):
+        module_name = "homeassistant.components.assist_pipeline.default_pipeline"
+        def _async_local_fallback_intent_filter(result):
+            return result.intent.name in ("HassGetState", "HassMediaSearchAndPlay")
+        original = _async_local_fallback_intent_filter
+        original.__module__ = module_name
+        pipeline = SimpleNamespace(__name__=module_name, _async_local_fallback_intent_filter=original)
+        modules = {
+            "homeassistant": SimpleNamespace(),
+            "homeassistant.const": SimpleNamespace(__version__="2026.11.2"),
+            "homeassistant.components": SimpleNamespace(),
+            "homeassistant.components.assist_pipeline": SimpleNamespace(default_pipeline=pipeline),
+        }
+        def result(name):
+            return SimpleNamespace(intent=SimpleNamespace(name=name))
+        with mock.patch.dict(sys.modules, modules):
+            self.assertTrue(self.module.register_native_clock_intents())
+            installed = pipeline._async_local_fallback_intent_filter
+            for name in ("HassGetCurrentTime", "HassGetCurrentDate"):
+                self.assertTrue(installed(result(name)))
+            for name in ("HassGetState", "HassMediaSearchAndPlay", "HassTurnOn", "HassLightSet", "NabuPlayRadio"):
+                self.assertEqual(installed(result(name)), original(result(name)))
+            self.assertTrue(self.module.register_native_clock_intents())
+            self.assertIs(installed, pipeline._async_local_fallback_intent_filter)
+            pipeline._async_local_fallback_intent_filter = original
+            modules["homeassistant.const"].__version__ = "2026.12.0"
+            self.assertFalse(self.module.register_native_clock_intents())
+            self.assertIs(original, pipeline._async_local_fallback_intent_filter)
 
     def test_unrecognized_upstream_handler_not_replaced(self):
         self.handlers[0] = SimpleNamespace(intent_type="HassLightSet")

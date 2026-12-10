@@ -5,6 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import yaml
+
 MODULE = Path(__file__).resolve().parents[3] / "scripts/nabu_deploy.py"
 spec = importlib.util.spec_from_file_location("nabu_deploy", MODULE)
 nabu = importlib.util.module_from_spec(spec)
@@ -111,16 +113,16 @@ class DeployTests(unittest.TestCase):
         store, source, descriptor = self.pinned_fixture()
         component = source / "nixos/system/nabu"
         (component / "manifest.json").write_bytes(b'{"domain":"nabu_web","version":"0.1.0"}\n')
-        for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES:
+        for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES + nabu.SERVICE_FILES:
             (component / name).unlink()
         _, release = nabu.load_pinned_release(descriptor, store_root=store)
-        self.assertTrue(all(release[name] is None for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES))
+        self.assertTrue(all(release[name] is None for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES + nabu.SERVICE_FILES))
         private = self.target.parent / "private-turns.sqlite3"
         private.write_bytes(b"synthetic data")
         self.release = release
         result = self.apply()
         self.assertEqual(result["status"], "applied")
-        self.assertTrue(all(not (self.target / name).exists() for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES))
+        self.assertTrue(all(not (self.target / name).exists() for name in nabu.MEMORY_FILES + nabu.FAMILY_FILES + nabu.SERVICE_FILES))
         self.assertEqual(private.read_bytes(), b"synthetic data")
 
     def test_memory_release_missing_pair_is_rejected(self):
@@ -151,6 +153,28 @@ class DeployTests(unittest.TestCase):
             nabu.validate_release(self.release)
         self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.2.0"}\n'
         nabu.validate_release(self.release)
+
+    def test_service_descriptions_required_for_new_release_and_legacy_valid(self):
+        self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.4.0"}\n'
+        self.release["services.yaml"] = None
+        with self.assertRaisesRegex(ValueError, "missing or empty service"):
+            nabu.validate_release(self.release)
+        self.release["manifest.json"] = b'{"domain":"nabu_web","version":"0.3.0"}\n'
+        nabu.validate_release(self.release)
+
+    def test_services_describe_existing_optional_actions(self):
+        descriptions = yaml.safe_load(
+            (MODULE.parent.parent / "nixos/system/nabu/services.yaml").read_text())
+        self.assertEqual(set(descriptions), {
+            "conversation_history", "conversation_briefing", "set_conversation_speaker",
+            "delete_conversation_turn", "personal_memory_put", "personal_memory_search",
+            "personal_memory_delete", "family_read",
+        })
+        self.assertEqual(set(descriptions["conversation_history"]["fields"]),
+                         {"start", "end", "text", "limit", "speaker_ref", "speaker_source"})
+        self.assertTrue(descriptions["personal_memory_put"]["fields"]["expected_version"]["required"])
+        self.assertTrue(descriptions["set_conversation_speaker"]["fields"]["speaker_ref"]["required"])
+        self.assertTrue(all("description" in value for value in descriptions.values()))
 
     def test_pinned_release_does_not_accept_revision_override(self):
         with self.assertRaises(SystemExit) as caught:
