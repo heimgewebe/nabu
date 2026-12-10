@@ -46,9 +46,24 @@ im HA-Konfigurationsverzeichnis; Verzeichnis und DB müssen dem
 Dienstbenutzer gehören und private Dateimodi haben. Der Adapter schreibt keine Gespräche oder
 Sprecherlabels in Git, Chronik, externe LLM-Tools oder Diagnoselogs.
 Bestehende HA-/ASR-Debuglogs sind unabhängig davon zu prüfen.
-Gespräche bleiben bis zur Löschung erhalten; externe Backups können ältere
-Daten enthalten. Eine produktive Sicherungs-/Aufbewahrungsregel ist vor
-Aktivierung gesondert zu prüfen.
+Gesprächsbeiträge und persönliche Erinnerungen bleiben im aktiven Speicher,
+bis der Eigentümer sie löscht. Beiträge und benannte Erinnerungen haben
+getrennte Löschwege. Das Entfernen eines Sprecherlabels erhält den Beitrag.
+
+Der reguläre Heim-PC-Export sichert die private Datenbank. Nach einer lokalen
+Löschung enthält der nächste erfolgreiche aktuelle Export den neuen Stand.
+Die vorherige Exportgeneration und ältere verschlüsselte Restic-Snapshots
+können den alten Stand enthalten. Sie altern nach der regulären Host-Retention
+aus. Die generationsbasierte Auswahl hängt von den vorhandenen Snapshots
+und erfolgreich ausgeführten Wartungsläufen ab. Ein festes Datum für das
+Verschwinden der letzten Kopie lässt sich daraus nicht ableiten.
+Ein persönlicher Löschauftrag löst kein pauschales Löschen von Sicherungen aus.
+
+Ein Restore kann einen älteren Datenstand wiederbringen. Vor der erneuten
+Freigabe bekannte spätere Löschungen und Labelkorrekturen mit dem Eigentümer
+abgleichen und über die normalen kontogebundenen Dienste erneut anwenden.
+Die geltende Auswahl der Sicherungsgenerationen steht in der
+[Host-Retentionsregel](https://github.com/heimgewebe/heim-pc/blob/main/nixos/system/modules/heim-pc-restic-retention.py).
 
 ## Authentifizierter Abruf
 
@@ -72,6 +87,27 @@ werden nicht automatisch an ChatGPT oder andere externe Anbieter weitergegeben.
 
 Aufruf mit einem authentifizierten HA-Client und angeforderter Service-Antwort.
 Kein Benutzer-ID-Parameter und kein Abruf für fremde Konten.
+
+### Einen eigenen Beitrag freiwillig zuordnen
+
+1. Im persönlich angemeldeten Home Assistant unter **Entwicklerwerkzeuge →
+   Aktionen** den Dienst `nabu_web.conversation_history` aufrufen. Ein enges
+   Zeitfenster und einige Wörter des gewünschten Beitrags angeben. Auf einem
+   Client ohne Zugriff auf die Entwicklerwerkzeuge kann ein bereits
+   berechtigter persönlicher HA-Client dieselben Dienste verwenden.
+2. In der Antwort den Beitrag anhand von Zeitpunkt und Wortlaut auswählen.
+   `nabu_web.set_conversation_speaker` mit dessen `turn_id` und dem
+   freiwilligen `speaker_ref` aufrufen. Nur `updated: true` bestätigt die
+   Änderung. Ein erneuter Abruf liefert das Label und `speaker_source: corrected`.
+3. Ein Irrtum lässt sich mit derselben Beitrags-ID und dem richtigen Label
+   korrigieren. Zum Zurücknehmen `speaker_ref: null` als YAML-Nullwert senden.
+   Beim Wiederabruf steht die Quelle auf `unknown`, der Gesprächsbeitrag
+   bleibt erhalten. Der Dienst `delete_conversation_turn` entfernt auf
+   ausdrücklichen Wunsch den ganzen ausgewählten Beitrag.
+
+Jede Zuordnung betrifft einen einzelnen Beitrag des angemeldeten Kontos.
+Sie gilt weder als Anmeldung noch für künftige Äußerungen. Eine Hörprobe
+am gemeinsamen Satelliten begründet keine persönliche Zuordnung.
 
 ## Private Gesprächsbriefings
 
@@ -125,9 +161,10 @@ Eine alte Custom-Sentences-Datei für NabuPrivateBriefing darf nicht
 installiert bleiben. Bei inkompatibler HA-Version bleibt nur der
 authentifizierte Dienstabruf; kein versionsblinder Rückfall auf einen Intent.
 
-Akustische Sprechertrennung, Stimmprofile und freiwilliges Enrollment
-sind weiterhin offen. Physische Satelliten können ohne Benutzer-ID laufen;
-ihr Inhalt wird nicht einem persönlichen Konto zugeschrieben.
+Der vorgesehene freiwillige Weg ist die ausdrückliche Zuordnung einzelner
+Beiträge. Er benötigt keine Stimmproben oder biometrische Registrierung.
+Physische Satelliten können ohne Benutzer-ID laufen; ihr Inhalt wird
+keinem persönlichen Konto zugeschrieben.
 Eine ausdrücklich freigegebene gemeinsame Gerätespeicherung mit separater
 Zugriffskontrolle ist ein eigener, noch nicht implementierter Schritt.
 

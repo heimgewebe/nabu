@@ -180,6 +180,15 @@ async def main():
                     status, result = await service(tokens[0], 'conversation_history', payload)
                     assert status == 200 and result['turns'] == [expected]
 
+                async def label_turn(row, label):
+                    data = {'turn_id': row['turn_id'], 'speaker_ref': label}
+                    status, reply = await service(tokens[0], 'set_conversation_speaker', data)
+                    assert status == 200 and reply == {'updated': True}
+                    expected = dict(row, speaker_ref=label,
+                                    speaker_source='unknown' if label is None else 'corrected')
+                    await assert_unchanged(expected)
+                    return expected
+
                 async def say(token, phrase):
                     result = await run(token, phrase)
                     return result['intent_output']['response']['speech']['plain']['speech']
@@ -199,6 +208,13 @@ async def main():
                     assert status == 200 and h['capture_active'] is True and (len(h['turns']) == 1)
                     row = h['turns'][0]
                     assert row['input_text'] == query and row['response_text'] and (row['status'] == 'completed')
+                    assert (row['speaker_ref'], row['speaker_source']) == ('Test-A', 'corrected')
+                    await denied_service('set_conversation_speaker',
+                                         {'turn_id': row['turn_id'], 'speaker_ref': None})
+                    await assert_unchanged(row)
+                    row = await label_turn(row, 'Test-B')
+                    row = await label_turn(row, None)
+                    print('PASS owner label survives restart, foreign change denied, correction and removal preserve turn', flush=True)
                     recall = await run(tokens[0], 'Briefe mich über die letzten beiden Tage')
                     assert query in recall['intent_output']['response']['speech']['plain']['speech']
                     await assert_unchanged(row)
@@ -441,6 +457,8 @@ async def main():
                     await assert_personal(corrected)
                 print('PASS actual registered tool boundary including Grabowski and both concurrent admission orders', flush=True)
                 print('PASS normal assistant memory tool, conflict protection, correction, recall and foreign denial', flush=True)
+                assert row['speaker_ref'] is None and row['speaker_source'] == 'unknown'
+                await label_turn(row, 'Test-A')
                 print('PASS phase write; preserve synthetic row for independent restart', flush=True)
         finally:
             await hass.async_stop(force=True)
