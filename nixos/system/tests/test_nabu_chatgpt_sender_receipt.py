@@ -36,6 +36,13 @@ class ReceiptHostTests(unittest.TestCase):
             self.nonce: {"stage": "message_verified", "at": self.now + 2}})
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
+    def test_response_promotes_delivery_and_survives_later_old_events(self):
+        for index, stage in enumerate(("click_attempted", "conversation_verified", "response_verified",
+                                       "message_sent", "claim_denied", "send_unconfirmed")):
+            self.record(stage, now=self.now + index)
+        self.assertEqual(json.loads(self.path.read_text())[self.nonce],
+                         {"stage": "response_verified", "at": self.now + 2})
+
     def test_prune_stale_and_keep_bounded_records(self):
         self.record("message_sent", now=self.now - 3601)
         for i in range(65):

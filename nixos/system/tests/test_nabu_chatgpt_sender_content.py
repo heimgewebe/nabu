@@ -58,6 +58,17 @@ const backgroundChrome = {
 vm.runInNewContext(data.background, {chrome: backgroundChrome, Date, URL});
 function openTab(tabId, documentURL = url, recovery = false, recoveredText = null) {
   const loc = {origin: documentURL.origin, pathname: documentURL.pathname, search: documentURL.search, href: documentURL.href};
+  let observed;
+  const listeners = {};
+  const local = "/c/local-chatgpt%3A11111111-2222-4333-8444-555555555555";
+  const saved = "/c/66666666-7777-4888-8999-aaaaaaaaaaaa";
+  function route(path, overrides = {}) {
+    const href = url.origin + path;
+    observed?.({destination: {url: href, sameDocument: true}, isTrusted: true,
+      userInitiated: false, navigationType: "replace", ...overrides});
+    loc.pathname = path;
+    loc.href = href;
+  }
   let hydrated = !data.delayedHydration;
   let clicks = 0;
   let historyReads = 0;
@@ -73,6 +84,11 @@ function openTab(tabId, documentURL = url, recovery = false, recoveredText = nul
     },
     click() {
       clicks++;
+      if (data.freshRoute) {
+        if (!data.skipLocal) route(local);
+        if (data.manual) listeners.pointerdown?.({isTrusted:true});
+        route(saved, data.traverse ? {navigationType:"traverse"} : {});
+      }
       if (data.sameDocumentHistory) {
         loc.pathname = "/c/existing-chat-12345678";
         loc.href = "https://chatgpt.com" + loc.pathname;
@@ -90,17 +106,39 @@ function openTab(tabId, documentURL = url, recovery = false, recoveredText = nul
   };
   const context = {
     location: loc, URL, URLSearchParams, TextEncoder, crypto: webcrypto, Date,
+    navigation: {
+      addEventListener(type, listener) { observed = listener; },
+      removeEventListener() { observed = undefined; }
+    },
     chrome: { runtime: {
       sendMessage(message) {
         return new Promise(resolve => {
-          if (!backgroundListener(message, {url: loc.href, frameId: 0, tab: {id: tabId}}, resolve)) {
+          if (!backgroundListener(message, {url: loc.href, frameId: 0, documentId: "doc-" + tabId + (data.replaced && loc.pathname === saved ? "-other" : ""), tab: {id: tabId}}, resolve)) {
             resolve({granted: false, recorded: false});
           }
         });
       }
     } },
     document: {
+      addEventListener(type, listener) { listeners[type] = listener; },
+      removeEventListener(type) { delete listeners[type]; },
       querySelectorAll(selector) {
+        if (selector === '[data-message-author-role]' && data.freshRoute &&
+            (loc.pathname === saved || loc.pathname === local && !data.missingLocalTurn)) {
+          const turn = (role, value) => ({...visible, innerText: value,
+            getAttribute(name) {
+              if (name === "data-message-id")
+                return data.otherId && loc.pathname === saved ? "bbbbbbbb-1111-4222-8333-aaaaaaaaaaaa" :
+                  "aaaaaaaa-1111-4222-8333-aaaaaaaaaaaa";
+              return role;
+            }, closest() {return null;}, querySelector() {return null;},
+            querySelectorAll(sel) {return sel === ".markdown" ? [{...visible, innerText:value}] : [];}
+          });
+          const turns = [turn("user", data.wrongText ? "other" : data.composer)];
+          if (data.reply) turns.push(turn("assistant", "423"));
+          if (data.extraTurn) turns.push(turn("user", "older"));
+          return turns;
+        }
         if (selector === "button") return data.missingSend ? [] : [send];
         if (selector.includes('data-message-author-role="user"')) {
           if (data.directUserTestId && !selector.includes('[data-testid="user-message"]')) return [];
@@ -230,6 +268,24 @@ class NabuChromeSendContentTests(unittest.TestCase):
             {"host": "net.heimgewebe.nabu_receipt", "body": {"nonce": "cd" * 12, "stage": stage}}
             for stage in ("click_attempted", "message_sent")
         ])
+
+    def test_fresh_chat_transition_keeps_one_click_and_binds_reply_to_its_turn(self):
+        for fixture, expected in (
+            ({}, "conversation_verified"),
+            ({"reply": True}, "response_verified"),
+            ({"reply": True, "manual": True}, "send_unconfirmed"),
+            ({"reply": True, "skipLocal": True}, "send_unconfirmed"),
+            ({"reply": True, "traverse": True}, "send_unconfirmed"),
+            ({"reply": True, "wrongText": True}, "send_unconfirmed"),
+            ({"reply": True, "otherId": True}, "send_unconfirmed"),
+            ({"reply": True, "missingLocalTurn": True}, "send_unconfirmed"),
+            ({"reply": True, "extraTurn": True}, "send_unconfirmed"),
+            ({"reply": True, "replaced": True}, "click_attempted"),
+        ):
+            with self.subTest(fixture=fixture):
+                result = self.send_once(freshRoute=True, **fixture)
+                self.assertEqual(result["clicks"], 1)
+                self.assertEqual(result["stage"], expected)
 
     def test_replaced_document_with_matching_historical_message_stays_unconfirmed(self):
         result = self.send_once(navigate=True)
@@ -377,6 +433,11 @@ class NabuChromeSendContentTests(unittest.TestCase):
         self.assertEqual(result["clicks"], 1)
         self.assertEqual(result["marked"], 1)
         self.assertEqual(sorted(result["perTabClicks"]), [0, 1])
+        self.assertEqual(result["stage"], "message_sent")
+
+    def test_session_storage_failure_preserves_original_one_click_path(self):
+        result = self.send_once(sessionFailure=True)
+        self.assertEqual(result["clicks"], 1)
         self.assertEqual(result["stage"], "message_sent")
 
     def test_storage_failure_fails_closed(self):

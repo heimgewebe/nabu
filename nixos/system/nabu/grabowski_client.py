@@ -48,7 +48,7 @@ CHATGPT_BROWSER_ARGV = (*CHATGPT_BROWSER_PREFIX, CHATGPT_VOICE_URL)
 MAX_CHATGPT_PROMPT_URL_BYTES = 4800
 CHATGPT_SENDER_KEY_PATH = Path("/config/.nabu-chatgpt-autosend.key")
 CHATGPT_SENDER_RECEIPTS_PATH = Path("/config/.nabu-chatgpt-send-receipts.json")
-SENDER_CONFIRMED = {"message_sent", "message_verified"}
+SENDER_CONFIRMED = {"message_sent", "message_verified", "conversation_verified", "response_verified"}
 SENDER_STAGES = SENDER_CONFIRMED | {
     "click_attempted", "send_unconfirmed", "already_present", "claim_unconfirmed",
     "claim_denied", "composer_changed", "expired", "verification_not_found",
@@ -258,10 +258,16 @@ async def _wait_sender_receipt(nonce: str, issued_at: int, *, seconds: float = 3
     if not await asyncio.to_thread(CHATGPT_SENDER_RECEIPTS_PATH.exists):
         return None
     deadline = time.monotonic() + seconds
+    response_deadline = None
     while True:
         stage = await asyncio.to_thread(_read_sender_receipt, nonce, issued_at)
         # A document replacement may still produce a positive receipt.
-        if stage is not None and stage not in {"click_attempted", "send_unconfirmed"}:
+        if stage == "conversation_verified":
+            if response_deadline is None:
+                response_deadline = time.monotonic() + 3
+            if time.monotonic() >= response_deadline:
+                return stage
+        elif stage is not None and stage not in {"click_attempted", "send_unconfirmed"}:
             return stage
         if time.monotonic() >= deadline:
             return stage
@@ -317,7 +323,11 @@ async def start_chatgpt_browser_text(
         task_id, state = await _start_chatgpt_desktop(session, launch)
         stage = None
     confirmed = stage in SENDER_CONFIRMED
-    if confirmed:
+    clicked = confirmed or stage in {"click_attempted", "send_unconfirmed"}
+    if stage == "response_verified":
+        status = "message_sent"
+        message = "Der Auftrag wurde abgesendet. Die Antwort ist im ChatGPT-Textchat sichtbar."
+    elif confirmed:
         status = "message_sent"
         message = "Der Auftrag wurde im ChatGPT-Textchat abgesendet. Eine Antwort ist noch nicht bestaetigt."
     elif signed and stage is not None:
@@ -340,10 +350,11 @@ async def start_chatgpt_browser_text(
         "auto_send_requested": signed,
         "sender_receipt_stage": stage,
         "browser_start_verified": state == "completed",
-        "composer_prefill_verified": confirmed,
+        "composer_prefill_verified": clicked,
+        "send_click_verified": clicked,
         "message_sent_verified": confirmed,
-        "chatgpt_login_verified": False,
-        "chatgpt_response_verified": False,
+        "chatgpt_login_verified": clicked,
+        "chatgpt_response_verified": stage == "response_verified",
         "message": message,
     }
 

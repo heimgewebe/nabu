@@ -358,6 +358,18 @@ class ChatGPTLocalReceiptTests(TestCase):
                 self.assertFalse(result["chatgpt_response_verified"])
                 self.assertEqual(result["status"], "message_sent")
 
+    def test_reply_requires_its_own_receipt(self):
+        for stage, expected in (("message_sent", False), ("conversation_verified", False),
+                                ("response_verified", True)):
+            with self.subTest(stage=stage), \
+                 mock.patch.object(grabowski, "_sender_key", return_value=b"k" * 32), \
+                 mock.patch.object(grabowski, "_launch_signed_text",
+                                   new=mock.AsyncMock(return_value=(None, None, stage))):
+                result = asyncio.run(grabowski.start_chatgpt_browser_text(object(), "Probe"))
+                self.assertTrue(result["chatgpt_login_verified"])
+                self.assertTrue(result["message_sent_verified"])
+                self.assertIs(result["chatgpt_response_verified"], expected)
+
     def test_click_attempt_or_unconfirmed_is_not_send_proof(self):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / "key"
@@ -377,6 +389,9 @@ class ChatGPTLocalReceiptTests(TestCase):
                     result = asyncio.run(grabowski.start_chatgpt_browser_text(object(), "Nabu-Test"))
                 self.assertEqual(start.await_count, 1)
                 self.assertTrue(result["browser_start_verified"])
+                self.assertTrue(result["send_click_verified"])
+                self.assertTrue(result["composer_prefill_verified"])
+                self.assertTrue(result["chatgpt_login_verified"])
                 self.assertFalse(result["message_sent_verified"])
                 self.assertEqual(result["status"], "send_unconfirmed")
                 path.write_text(json.dumps({nonce: {"stage": "click_attempted", "at": now}}))

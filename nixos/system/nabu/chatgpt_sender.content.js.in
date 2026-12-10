@@ -133,6 +133,80 @@
   };
   const ownMessageVisible = () => ownMessageTexts().includes(prompt);
 
+  // Observe only the signed document, starting immediately before its one click.
+  // ChatGPT creates a temporary conversation and promotes it to a saved one.
+  // A manual navigation, history traversal, reload or second destination cancels proof.
+  function watchNewConversation() {
+    const nav = globalThis.navigation;
+    const transient = /^\/c\/local-chatgpt(?:%3A|:)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+    const saved = /^\/c\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/?$/i;
+    let localPath, savedPath, userMessageId, cancelled = false;
+    const capture = () => {
+      if (cancelled || savedPath || location.pathname !== (localPath || "/")) return;
+      const id = matchingUserId([...document.querySelectorAll('[data-message-author-role]')][0]);
+      if (id && userMessageId && userMessageId !== id) cancelled = true;
+      if (id) userMessageId = id;
+    };
+    // A mutation can expose the optimistic turn before the next poll or navigation.
+    const observer = globalThis.MutationObserver && new MutationObserver(capture);
+    observer?.observe(document.documentElement, {subtree:true, childList:true, attributes:true,
+      attributeFilter:["data-message-id"]});
+    const cancel = event => { if (event.isTrusted) cancelled = true; };
+    const observe = event => {
+      if (cancelled) return;
+      capture();
+      const url = new URL(event.destination.url);
+      if (!event.isTrusted || !event.destination.sameDocument || event.userInitiated ||
+          !["push", "replace"].includes(event.navigationType) || url.origin !== location.origin) {
+        cancelled = true;
+      } else if (url.pathname === (savedPath || localPath || "/")) {
+        return;
+      } else if (!localPath && transient.test(url.pathname)) {
+        localPath = url.pathname;
+      } else if (localPath && !savedPath && saved.test(url.pathname)) {
+        savedPath = url.pathname;
+      } else {
+        cancelled = true;
+      }
+    };
+    nav?.addEventListener("navigate", observe);
+    const inputs = ["pointerdown", "keydown", "click"];
+    for (const type of inputs) document.addEventListener?.(type, cancel, true);
+    return {
+      saved() { return !cancelled && savedPath === location.pathname ? userMessageId : undefined; },
+      viable() { return !cancelled && (location.pathname === "/" || location.pathname === localPath || location.pathname === savedPath); },
+      stop() {
+        observer?.disconnect();
+        nav?.removeEventListener("navigate", observe);
+        for (const type of inputs) document.removeEventListener?.(type, cancel, true);
+      }
+    };
+  }
+
+  // A fresh conversation must consist of exactly the requested user turn and
+  // its following assistant turn. Exclude errors, placeholders and tool-only turns.
+  function matchingUserId(body) {
+    if (!body || body.getAttribute("data-message-author-role") !== "user") return;
+    const id = body.getAttribute("data-message-id");
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id || "")) return;
+    const nodes = [body, ...body.querySelectorAll("div,p,span")];
+    if (nodes.some(node => visible(node) && normalize(node.innerText) === prompt)) return id;
+  }
+
+  function newConversationStage(userMessageId) {
+    if (signInVisible()) return null;
+    const turns = [...document.querySelectorAll('[data-message-author-role]')];
+    if (turns.length < 1 || turns.length > 2 || matchingUserId(turns[0]) !== userMessageId) return null;
+    const reply = turns[1];
+    if (reply && reply.getAttribute("data-message-author-role") === "assistant" &&
+        !reply.closest('[role="alert"],[data-testid*="error"]') &&
+        !reply.querySelector('[role="alert"],[data-testid*="error"]') &&
+        [...reply.querySelectorAll(".markdown")].some(node => visible(node) && normalize(node.innerText))) {
+      return "response_verified";
+    }
+    return "conversation_verified";
+  }
+
   if (verifyOnly) {
     // Recover an ambiguous send receipt without another click. The signed
     // digest and exact conversation path bind this read-only operation.
@@ -199,17 +273,31 @@
 
       // Do not manipulate the application's router before clicking the button.
       // The durable claim already prevents repeating a possibly sent message.
-      button.click();
-      await report("click_attempted");
-      for (let j = 0; j < 75; j++) {
-        // A matching message on a history route may predate this click.
-        // Without causal destination evidence leave the send unconfirmed.
-        if (location.origin !== "https://chatgpt.com" ||
-            location.pathname !== initialPath) break;
-        if (ownMessageVisible()) { await report("message_sent"); return; }
-        await wait(200);
+      const fresh = watchNewConversation();
+      let confirmed = false;
+      try {
+        button.click();
+        await report("click_attempted");
+        for (let j = 0; j < 150 && nowSeconds() <= expiresAt; j++) {
+          if (location.origin !== "https://chatgpt.com" || !fresh.viable()) break;
+          const userMessageId = fresh.saved();
+          if (userMessageId) {
+            const stage = newConversationStage(userMessageId);
+            if (stage) {
+              confirmed = true;
+              await report(stage);
+              if (stage === "response_verified") return;
+            }
+          } else if (location.pathname === initialPath && ownMessageVisible()) {
+            confirmed = true;
+            await report("message_sent");
+          }
+          await wait(200);
+        }
+      } finally {
+        fresh.stop();
       }
-      await report("send_unconfirmed");
+      if (!confirmed) await report("send_unconfirmed");
       return;
     }
     await report(waiting);
