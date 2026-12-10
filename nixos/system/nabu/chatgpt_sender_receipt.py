@@ -16,7 +16,7 @@ HOST_NAME = "net.heimgewebe.nabu_receipt"
 RECEIPT_PATH = Path.home() / ".local/share/heimgewebe/home-assistant/.nabu-chatgpt-send-receipts.json"
 MAX_BYTES = 32768
 MAX_RECEIPTS = 64
-CONFIRMED = {"message_sent", "message_verified"}
+CONFIRMED = {"message_sent", "message_verified", "conversation_verified", "response_verified"}
 STAGES = CONFIRMED | {
     "click_attempted", "send_unconfirmed", "already_present", "claim_unconfirmed",
     "claim_denied", "composer_changed", "expired", "verification_not_found",
@@ -68,7 +68,7 @@ def record_receipt(path, message, *, now=None):
         old = recent_receipts(path, now)
         before = old.get(nonce, {}).get("stage")
         # An old or duplicate browser event must never erase a proven send.
-        if before in CONFIRMED:
+        if before in CONFIRMED and (stage != "response_verified" or before == stage):
             return {"recorded": True}
         if before in ("click_attempted", "send_unconfirmed") and stage in (
                 "already_present", "claim_denied", "claim_unconfirmed", "expired",
