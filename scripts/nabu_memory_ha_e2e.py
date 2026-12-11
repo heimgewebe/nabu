@@ -487,6 +487,15 @@ async def main():
                 from homeassistant.util import dt as ha_dt
                 from babel.dates import format_date
                 calls = []
+                dialogue_prompts = []
+                dialogue_answers = {
+                    "Synthetischer Gesprächsbeitrag.": "Das ist ein sachlicher Beitrag.",
+                    "Noch ein synthetischer Beitrag.": "Das ist ein weiterer Beitrag.",
+                    "Synthetische Aufnahmebeschwerde.":
+                        "Ich habe den fehlenden Teil nicht gehört.\n\n"
+                        "Erzähl mir noch mal, was du sagen wolltest, dann höre ich zu.",
+                    "Danke.": "Gern.",
+                }
                 class SyntheticControlAgent(conversation.ConversationEntity):
                     _attr_name = 'NABU Clock Regression'
                     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
@@ -495,6 +504,17 @@ async def main():
                         return ['de']
                     async def _async_handle_message(self, user_input, chat_log):
                         calls.append(user_input.text)
+                        if user_input.text in dialogue_answers:
+                            # Exercise HA's actual question-mark decision, not a
+                            # fabricated successful model or physical speech run.
+                            dialogue_prompts.append(user_input.extra_system_prompt)
+                            await chat_log.async_provide_llm_data(
+                                user_input.as_llm_context('ollama'), None,
+                                'Synthetisches Testsystem.', user_input.extra_system_prompt)
+                            chat_log.async_add_assistant_content_without_tools(
+                                conversation.AssistantContent(agent_id=self.entity_id,
+                                    content=dialogue_answers[user_input.text]))
+                            return conversation.async_get_result_from_chat_log(user_input, chat_log)
                         response = ha_intent.IntentResponse(language=user_input.language)
                         response.async_set_speech('Synthetische Modellrückfrage.')
                         chat_log.async_add_assistant_content_without_tools(
@@ -572,6 +592,150 @@ async def main():
                                        expected_error='intent-unauthorized') == 'intent-unauthorized'
                 assert len(calls) == before
                 print('PASS actual HA clock continuation negative cases and foreign session denied', flush=True)
+                # The actual HA processor, segmenter, session ownership and
+                # native conversation result are exercised here. Audio chunks
+                # contain only generated zeros and synthetic VAD probabilities;
+                # no microphone, real model, device or private data is involved.
+                from dataclasses import replace
+                from homeassistant.components.assist_pipeline.models import (
+                    AudioSettings, PipelineStage, PipelineEventType,
+                )
+                from homeassistant.components.assist_pipeline.vad import VoiceCommandSegmenter
+                from homeassistant.helpers.chat_session import async_get_chat_session
+                from custom_components import nabu_web as nabu
+                assert getattr(default_pipeline._DefaultPipelineProcessor.recognize_intent,
+                               '_nabu_dialogue_hass', None) is hass
+                dialogue_pipe = replace(clock_pipe, stt_engine='stt.faster_whisper',
+                                        stt_language='de', tts_engine='tts.piper',
+                                        tts_language='de_DE')
+
+                async def dialogue_run(phrase, cid=None, *, owner=a.id,
+                                       satellite='assist_satellite.synthetic_nabu',
+                                       probabilities=None, extra=None, expected_error=None):
+                    events = []
+                    host = SimpleNamespace(
+                        hass=hass, pipeline=dialogue_pipe, context=core.Context(user_id=owner),
+                        device_id=None, satellite_id=satellite, end_stage=PipelineStage.TTS,
+                        audio_settings=AudioSettings(is_vad_enabled=False),
+                        process_event=events.append, capture_audio=lambda chunk: None)
+                    processor = default_pipeline._DefaultPipelineProcessor(host)
+                    with async_get_chat_session(hass, cid, context=None) as session:
+                        await processor.prepare_recognize_intent(session)
+                        vad_stats = None
+                        if probabilities is not None:
+                            vad = VoiceCommandSegmenter()
+
+                            async def chunks():
+                                for index, probability in enumerate(probabilities):
+                                    yield default_pipeline.EnhancedAudioChunk(
+                                        audio=bytes(3200), timestamp_ms=index * 100,
+                                        speech_probability=probability)
+
+                            count = sum([len(chunk) async for chunk in
+                                         processor._speech_to_text_stream(chunks(), vad)])
+                            vad_stats = (count / 32000, vad.timed_out, vad.timeout_seconds)
+                        if phrase is None:
+                            return None, session.conversation_id, vad_stats, processor
+                        try:
+                            await processor.recognize_intent(
+                                phrase, session.conversation_id, extra)
+                        except default_pipeline.IntentRecognitionError as err:
+                            assert expected_error is not None and err.code == expected_error, err
+                            return err.code, session.conversation_id, vad_stats, processor
+                        assert expected_error is None
+                        result = next(e.data for e in events if e.type == PipelineEventType.INTENT_END)
+                        # No raw truncated command may enter the native event
+                        # or the synthetic model. Only its endpoint marker may.
+                        if probabilities is not None and vad_stats[1]:
+                            started = next(e.data for e in events if e.type == PipelineEventType.INTENT_START)
+                            assert started['intent_input'] == '[Aufnahmegrenze erreicht]'
+                        return result, session.conversation_id, vad_stats, processor
+
+                def continuation(result):
+                    return result['intent_output']['continue_conversation']
+
+                def native_speech(result):
+                    return result['intent_output']['response']['speech']['plain']['speech']
+
+                before = len(calls)
+                result, cid, _, proc = await dialogue_run('Gesprächsmodus starten')
+                assert result['processed_locally'] and continuation(result)
+                assert len(calls) == before
+                assert proc._conversation_data._nabu_dialogue['remaining'] == nabu.DIALOGUE_TURNS
+
+                # Longer speech, a natural pause, more speech and final silence.
+                with patch.object(conversation, 'async_handle_intents',
+                                  wraps=conversation.async_handle_intents) as local_match:
+                    result, same, vad, proc = await dialogue_run(
+                        'Synthetischer Gesprächsbeitrag.', cid,
+                        probabilities=[1.0]*200+[0.0]*10+[1.0]*20+[0.0]*20,
+                        extra='Synthetic preserved extra prompt')
+                    assert local_match.await_count == 1, 'native command path lost'
+                assert same == cid and vad[0] > 23 and not vad[1] and vad[2] == 60.0, vad
+                assert not result['processed_locally'] and continuation(result)
+                assert native_speech(result) == dialogue_answers['Synthetischer Gesprächsbeitrag.']
+                assert dialogue_prompts[-1].count(nabu.DIALOGUE_POLICY) == 1
+                assert 'Synthetic preserved extra prompt' in dialogue_prompts[-1]
+
+                # A continuous overlong turn may not execute even an explicit
+                # private command. It stops at the actual extended VAD ceiling.
+                before = len(calls)
+                result, same, vad, proc = await dialogue_run(
+                    'Vergiss mein NABU-Testwort.', cid, probabilities=[1.0]*620)
+                assert same == cid and 59.7 <= vad[0] <= 60.1 and vad[1] and vad[2] == 60.0, vad
+                assert result['processed_locally'] and continuation(result)
+                assert 'nicht vollständig' in native_speech(result)
+                assert len(calls) == before
+                result, same, _, proc = await dialogue_run('Gespräch beenden', cid)
+                assert same == cid and result['processed_locally'] and not continuation(result)
+                assert proc._conversation_data._nabu_dialogue is None
+                print('PASS native dialogue start, long VAD, natural pause, cutoff before private/model action and stop', flush=True)
+
+                # HA itself returns False for the imperative ending in a
+                # period. The native result must be corrected before INTENT_END.
+                result, cid, _, proc = await dialogue_run(
+                    'Synthetische Aufnahmebeschwerde.', extra='Synthetic preserved extra prompt')
+                assert continuation(result) and not result['processed_locally']
+                result, same, _, proc = await dialogue_run('Danke.', cid)
+                assert same == cid and not continuation(result)
+                assert dialogue_prompts[-1].count(nabu.DIALOGUE_POLICY) == 1
+                assert 'Synthetic preserved extra prompt' in dialogue_prompts[-1]
+                assert proc._conversation_data.continue_conversation_agent is None
+                print('PASS native imperative continuation, ordinary final answer, once-only contextual prompt', flush=True)
+
+                # Ordinary commands still have the original 15-second
+                # ceiling; an incomplete command is not passed to the agent.
+                before = len(calls)
+                result, _, vad, proc = await dialogue_run(
+                    'Schalte das Licht aus.', probabilities=[1.0]*170)
+                assert vad[1] and 14.7 <= vad[0] <= 15.1 and vad[2] == 15.0, vad
+                assert result['processed_locally'] and not continuation(result)
+                assert len(calls) == before
+                # No detected voice means no extension, even after opt-in.
+                result, cid, _, proc = await dialogue_run('Gesprächsmodus starten')
+                _, same, vad, proc = await dialogue_run(None, cid, probabilities=[0.0]*170)
+                assert same == cid and vad[1] and 14.7 <= vad[0] <= 15.1 and vad[2] == 15.0, vad
+                # Native continuation was consumed; an unrelated new wake
+                # cannot inherit the extended mode after silence.
+                result, same, _, proc = await dialogue_run('Danke.', cid)
+                assert same == cid and not continuation(result)
+                assert proc._conversation_data._nabu_dialogue is None
+                # Exhaustion of the extended-turn budget does not force any
+                # additional listening. An ordinary native reply is unchanged.
+                result, cid, _, proc = await dialogue_run('Gesprächsmodus starten')
+                proc._conversation_data._nabu_dialogue['remaining'] = 1
+                result, same, _, proc = await dialogue_run('Noch ein synthetischer Beitrag.', cid)
+                assert same == cid and not continuation(result)
+                assert proc._conversation_data._nabu_dialogue is None
+                # Scope and native session ownership remain authoritative.
+                result, cid, _, proc = await dialogue_run('Gesprächsmodus starten', satellite=None)
+                assert not result['processed_locally']
+                assert getattr(proc._conversation_data, '_nabu_dialogue', None) is None
+                result, cid, _, proc = await dialogue_run('Gesprächsmodus starten')
+                result, _, _, _ = await dialogue_run(
+                    'Gespräch beenden', cid, owner=b.id, expected_error='intent-unauthorized')
+                assert result == 'intent-unauthorized'
+                print('PASS ordinary VAD ceiling, no-speech ceiling, exhausted turn budget, scope and foreign session', flush=True)
                 # Do not let the additional synthetic pipeline alter the
                 # separate persistent memory policy after the restart.
                 await clock_store.async_delete_item(clock_pipe.id)

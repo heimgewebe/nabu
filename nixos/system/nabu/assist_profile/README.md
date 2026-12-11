@@ -42,6 +42,33 @@ das Profil nicht automatisch.
   bisherige Behandlung. Bei inkompatiblem HA-Vertrag bleibt der ursprüngliche
   Pfad erhalten. Die produktive Abnahme erfordert echte Assist-Läufe mit
   processed_locally=true und ohne Modellaufruf, nicht bloß Filterrückgaben.
+- Begrenzter Sprachgesprächsmodus unter HA 2026.11.2: nach Wakeword
+  „Gesprächsmodus starten“ (oder „Lass uns reden“) sagen. Nur die bestehende
+  lokale deutsche NABU-Satellitenpipeline mit lokalem STT/TTS wird erweitert.
+  Die normale initiale Wartezeit von 15 s bleibt bestehen. Erst nach
+  erkannter Sprache wird die laufende Aufnahme auf maximal 60 s ab Start
+  erweitert; natürliche Pausen bis zum nativen 1,25-s-VAD-Wert sind erlaubt.
+  Der Modus lässt höchstens acht weitere Beiträge innerhalb eines
+  fünfminütigen Aktivierungsfensters derselben HA-Sitzung zu. Bereits
+  begonnene Aufnahmen enden an ihrer eigenen 60-s-Grenze. „Gespräch beenden“
+  beendet ihn nativ; ausbleibende Fortsetzung, Fehler oder Erschöpfung der
+  Modusgrenzen führen zurück zum normalen Verhalten. Die bestehende
+  TTS-Unterbrechung am Satelliten ist kein garantiertes Gesprächsende:
+  Bei einer vorgesehenen Fortsetzung kann sie das weitere Sprechen
+  ermöglichen. Die physische Stummschaltung bleibt maßgeblich. Das native
+  `continue_conversation`-Ergebnis wird für die bekannte direkte
+  Schlussaufforderung auch ohne Fragezeichen korrigiert; im ausdrücklich
+  aktivierten Modus ist die Fortsetzung unabhängig vom Satzzeichen.
+  Für einen rein modusbedingten Folgeturn bleibt die native lokale
+  Intent-Erkennung zulässig. Eine native abschließende Geräte-/Uhrzeitantwort
+  beendet den Modus. Echte modellbedingte Klärungsfragen behalten HA-Routing.
+  Ein VAD-Timeout wird als unvollständige Aufnahme gemeldet und vor
+  Geräte-, Privat- und Modellbefehlen abgefangen; der abgeschnittene Inhalt
+  wird nicht in den Modellkontext übernommen. Endpoint-Logs enthalten nur
+  Modus-/Grenzwertdaten, keine neuen Sprachaufnahmen. Die kurze zusätzliche
+  Gesprächsregel wird im vorhandenen HA-Extra-Systemprompt nur einmal
+  ergänzt, ohne private Konfiguration zu ersetzen. Modell und native
+  Werkzeugrechte bleiben unverändert.
 - `prompt-addendum.txt`: zusätzliche Regel für kompakte Werkzeugentscheidungen
   und frische Grabowski-Auftragsstatusabfragen. Sie wird einmal an den
   vorhandenen privaten Nabu-Systemprompt angefügt, nicht statt seiner geladen.
