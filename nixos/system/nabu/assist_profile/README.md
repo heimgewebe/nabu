@@ -32,12 +32,16 @@ das Profil nicht automatisch.
   `ACTION_DONE` und einem statischen Erfolgstext führen. Deshalb keine
   Erfolgsaussage bei fehlender oder negativer Ergebnisrückgabe; `ACTION_DONE`
   allein ist kein Nachweis für eine physische Aktion.
-- Die Component ergänzt ausschließlich unter HA 2026.11.2 den nativen
-  Fallback-Filter um die vorhandenen lesenden Uhrzeit-/Datumsintents.
-  Die HA-Grammatik und Handler bleiben maßgeblich; andere Intents behalten
-  ihre bisherige Filterentscheidung. Bei abweichendem HA-Vertrag bleibt
-  der ursprüngliche Pfad erhalten. Die echte deutsche Assist-Pipeline
-  muss nach Aktivierung Uhrzeit und Datum ohne Modellaufruf beantworten.
+- Die HA-Grammatik und die nativen lesenden Uhrzeit-/Datumsintents bleiben
+  maßgeblich. Der native HA-Fallback-Filter bleibt unverändert (True schließt
+  einen Intent aus). Die additive Grammatik ergänzt eindeutige indirekte
+  Zeit-/Datumsfragen. Nur unter HA 2026.11.2 behandelt die Component auch
+  während einer LLM-Fortsetzung strikt erkannte, slotfreie Uhrzeit-/Datums-
+  fragen über den bereits erkannten HA-Intent und die native Sitzungsprüfung.
+  Andere Intents, Satztrigger, Agenten und normale Turns behalten ihre
+  bisherige Behandlung. Bei inkompatiblem HA-Vertrag bleibt der ursprüngliche
+  Pfad erhalten. Die produktive Abnahme erfordert echte Assist-Läufe mit
+  processed_locally=true und ohne Modellaufruf, nicht bloß Filterrückgaben.
 - `prompt-addendum.txt`: zusätzliche Regel für kompakte Werkzeugentscheidungen
   und frische Grabowski-Auftragsstatusabfragen. Sie wird einmal an den
   vorhandenen privaten Nabu-Systemprompt angefügt, nicht statt seiner geladen.

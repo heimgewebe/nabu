@@ -148,8 +148,8 @@
   },
   "files": {
     "native_commands.yaml": {
-      "sha256": "377c0136837666a07bb3106dc3516e7b5e03eac7940828b2a689591dc69c4ddf",
-      "bytes": 4788
+      "sha256": "ac13b9fe1bdb68c40fd477b785d8720a9f80912cdbc46f1b88f959c8bb91b2c0",
+      "bytes": 5350
     },
     "native_intent_scripts.yaml": {
       "sha256": "6bd763d09b371ed1e21a88ca8f09fb45711b8939691bd1ba01641f712a29a451",

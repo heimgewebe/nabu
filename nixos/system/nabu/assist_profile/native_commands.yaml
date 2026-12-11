@@ -9,6 +9,17 @@ lists:
       - in: "hell[ ]gelb"
         out: "lightyellow"
 intents:
+  HassGetCurrentTime:
+    data:
+      - sentences:
+          - "(ich (hab|habe) [doch ]gefragt|ich (wollte|möchte) wissen) wie spät es ist"
+          - "(ich (hab|habe) [doch ]gefragt|ich (wollte|möchte) wissen) wie viel Uhr es ist"
+          - "(kannst du mir [bitte ]sagen|sag mir [bitte]) wie spät es ist"
+  HassGetCurrentDate:
+    data:
+      - sentences:
+          - "(ich (hab|habe) [doch ]gefragt|ich (wollte|möchte) wissen) welches Datum wir [heute ]haben"
+          - "(kannst du mir [bitte ]sagen|sag mir [bitte]) welches Datum wir [heute ]haben"
   HassLightSet:
     data:
       - sentences:
