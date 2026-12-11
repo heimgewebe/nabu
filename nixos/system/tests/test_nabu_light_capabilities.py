@@ -168,34 +168,41 @@ class LightCapabilitiesTests(IsolatedAsyncioTestCase):
         self.on_started.call_args.args[1](self.hass)
         self.assertIsInstance(self.handlers[0], self.module.CapabilityAwareLightSet)
 
-    def test_native_clock_filter_is_narrow_version_bound_and_idempotent(self):
+    def test_clock_continuation_leaves_upstream_filter_unchanged(self):
         module_name = "homeassistant.components.assist_pipeline.default_pipeline"
         def _async_local_fallback_intent_filter(result):
+            # True excludes, False permits native handling.
             return result.intent.name in ("HassGetState", "HassMediaSearchAndPlay")
-        original = _async_local_fallback_intent_filter
+        class Processor:
+            async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
+                return ("original", False)
+        original = Processor.recognize_intent
         original.__module__ = module_name
-        pipeline = SimpleNamespace(__name__=module_name, _async_local_fallback_intent_filter=original)
+        upstream = _async_local_fallback_intent_filter
+        pipeline = SimpleNamespace(__name__=module_name, _DefaultPipelineProcessor=Processor,
+                                   _async_local_fallback_intent_filter=upstream)
         modules = {
+            "hassil": SimpleNamespace(RecognizeResult=object),
             "homeassistant": SimpleNamespace(),
-            "homeassistant.const": SimpleNamespace(__version__="2026.11.2"),
-            "homeassistant.components": SimpleNamespace(),
+            "homeassistant.const": SimpleNamespace(__version__="2026.12.0"),
+            "homeassistant.components": SimpleNamespace(conversation=SimpleNamespace()),
             "homeassistant.components.assist_pipeline": SimpleNamespace(default_pipeline=pipeline),
+            "homeassistant.components.assist_pipeline.models": SimpleNamespace(PipelineEvent=object, PipelineEventType=object),
+            "homeassistant.exceptions": SimpleNamespace(Unauthorized=Exception),
+            "homeassistant.helpers.chat_session": SimpleNamespace(async_get_chat_session=object()),
         }
-        def result(name):
-            return SimpleNamespace(intent=SimpleNamespace(name=name))
         with mock.patch.dict(sys.modules, modules):
-            self.assertTrue(self.module.register_native_clock_intents())
-            installed = pipeline._async_local_fallback_intent_filter
+            self.assertFalse(self.module.register_native_clock_continuation(self.hass))
+            self.assertIs(Processor.recognize_intent, original)
+            modules["homeassistant.const"].__version__ = "2026.11.2"
+            self.assertTrue(self.module.register_native_clock_continuation(self.hass))
+            installed = Processor.recognize_intent
+            self.assertIsNot(installed, original)
+            self.assertTrue(self.module.register_native_clock_continuation(self.hass))
+            self.assertIs(installed, Processor.recognize_intent)
+            self.assertIs(pipeline._async_local_fallback_intent_filter, upstream)
             for name in ("HassGetCurrentTime", "HassGetCurrentDate"):
-                self.assertTrue(installed(result(name)))
-            for name in ("HassGetState", "HassMediaSearchAndPlay", "HassTurnOn", "HassLightSet", "NabuPlayRadio"):
-                self.assertEqual(installed(result(name)), original(result(name)))
-            self.assertTrue(self.module.register_native_clock_intents())
-            self.assertIs(installed, pipeline._async_local_fallback_intent_filter)
-            pipeline._async_local_fallback_intent_filter = original
-            modules["homeassistant.const"].__version__ = "2026.12.0"
-            self.assertFalse(self.module.register_native_clock_intents())
-            self.assertIs(original, pipeline._async_local_fallback_intent_filter)
+                self.assertFalse(upstream(SimpleNamespace(intent=SimpleNamespace(name=name))))
 
     def test_unrecognized_upstream_handler_not_replaced(self):
         self.handlers[0] = SimpleNamespace(intent_type="HassLightSet")

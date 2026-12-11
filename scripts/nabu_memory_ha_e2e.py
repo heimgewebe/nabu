@@ -32,6 +32,11 @@ async def main():
             (p / 'custom_components').mkdir()
             shutil.copytree(pathlib.Path(__file__).resolve().parents[1] / 'nixos/system/nabu', p / 'custom_components/nabu_web')
             (p / 'configuration.yaml').write_text('{}\n')
+            sentences = p / 'custom_sentences/de'
+            sentences.mkdir(parents=True)
+            shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] /
+                            'nixos/system/nabu/assist_profile/native_commands.yaml',
+                            sentences / 'nabu_native_commands.yaml')
         hass = core.HomeAssistant(tmp)
         loader.async_setup(hass)
         hass.config.skip_pip = True
@@ -113,25 +118,37 @@ async def main():
             base = 'http://127.0.0.1:18123'
             async with ClientSession(timeout=ClientTimeout(total=35), trust_env=False) as session:
 
-                async def run(token, query):
+                async def run(token, query, *, pipeline_id=pipe.id, conversation_id=None, expected_error=None):
                     async with session.ws_connect(base + '/api/websocket') as ws:
                         assert (await ws.receive_json())['type'] == 'auth_required'
                         await ws.send_json({'type': 'auth', 'access_token': token})
                         assert (await ws.receive_json())['type'] == 'auth_ok'
-                        await ws.send_json({'id': 1, 'type': 'assist_pipeline/run', 'start_stage': 'intent', 'end_stage': 'intent', 'pipeline': pipe.id, 'input': {'text': query}, 'timeout': 15})
+                        request = {'id': 1, 'type': 'assist_pipeline/run', 'start_stage': 'intent',
+                                   'end_stage': 'intent', 'pipeline': pipeline_id,
+                                   'input': {'text': query}, 'timeout': 15}
+                        if conversation_id is not None:
+                            request['conversation_id'] = conversation_id
+                        await ws.send_json(request)
                         events = []
                         for _ in range(25):
                             m = await asyncio.wait_for(ws.receive_json(), 20)
                             if m.get('type') == 'result' and (not m.get('success')):
-                                raise AssertionError('pipeline result error ' + str(m.get('error', {}).get('code')))
+                                code = m.get('error', {}).get('code')
+                                if expected_error is not None and code == expected_error:
+                                    return code
+                                raise AssertionError('pipeline result error ' + str(code))
                             if m.get('type') == 'event':
                                 ev = m['event']
                                 events.append(ev)
                                 if ev.get('type') == 'error':
-                                    raise AssertionError('pipeline event error ' + str(ev.get('data', {}).get('code')))
+                                    code = ev.get('data', {}).get('code')
+                                    if expected_error is not None and code == expected_error:
+                                        return code
+                                    raise AssertionError('pipeline event error ' + str(code))
                                 if ev.get('type') == 'run-end':
                                     break
                         assert events[-1]['type'] == 'run-end'
+                        assert expected_error is None, 'expected authorization error'
                         intent = next((e['data'] for e in events if e['type'] == 'intent-end'))
                         return intent
 
@@ -460,6 +477,105 @@ async def main():
                 assert row['speaker_ref'] is None and row['speaker_source'] == 'unknown'
                 await label_turn(row, 'Test-A')
                 print('PASS phase write; preserve synthetic row for independent restart', flush=True)
+                # Real HA consumer, not a mock of the fallback predicate. The
+                # only synthetic component is a CONTROL-enabled agent standing
+                # in for the unavailable LLM; no external model or device.
+                from homeassistant.components import conversation
+                from homeassistant.components.assist_pipeline import pipeline as ha_pipeline
+                from homeassistant.components.assist_pipeline import default_pipeline
+                from homeassistant.helpers import intent as ha_intent
+                from homeassistant.util import dt as ha_dt
+                from babel.dates import format_date
+                calls = []
+                class SyntheticControlAgent(conversation.ConversationEntity):
+                    _attr_name = 'NABU Clock Regression'
+                    _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
+                    @property
+                    def supported_languages(self):
+                        return ['de']
+                    async def _async_handle_message(self, user_input, chat_log):
+                        calls.append(user_input.text)
+                        response = ha_intent.IntentResponse(language=user_input.language)
+                        response.async_set_speech('Synthetische Modellrückfrage.')
+                        chat_log.async_add_assistant_content_without_tools(
+                            conversation.AssistantContent(agent_id=self.entity_id,
+                                content='Synthetische Modellrückfrage.'))
+                        return conversation.ConversationResult(response, chat_log.conversation_id,
+                                                               continue_conversation=True)
+                agent = SyntheticControlAgent()
+                agent.entity_id = 'conversation.nabu_ki_lokal'
+                await hass.data[conversation.DATA_COMPONENT].async_add_entities([agent])
+                await hass.async_block_till_done()
+                assert conversation.async_get_agent(hass, agent.entity_id) is agent
+                assert hass.states.get(agent.entity_id).attributes['supported_features'] & conversation.ConversationEntityFeature.CONTROL
+                assert not getattr(default_pipeline._async_local_fallback_intent_filter,
+                                   '_nabu_native_clock_intents', False)
+                options = pipe.to_json()
+                del options['id']
+                options.update(name='Synthetic clock consumer', language='de',
+                               conversation_language='de', conversation_engine=agent.entity_id,
+                               prefer_local_intents=True)
+                clock_store = hass.data[ha_pipeline.KEY_ASSIST_PIPELINE].pipeline_store
+                clock_pipe = await clock_store.async_create_item(options)
+                async def clock_run(phrase, cid=None, token=tokens[0], expected_error=None):
+                    return await run(token, phrase, pipeline_id=clock_pipe.id,
+                                     conversation_id=cid, expected_error=expected_error)
+                def expect_local(result, previous_count, phrase):
+                    assert result['processed_locally'] is True, result
+                    output = result['intent_output']
+                    assert output['continue_conversation'] is False
+                    assert output['response']['response_type'] != 'error', output
+                    assert len(calls) == previous_count, calls
+                    speech = output['response']['speech']['plain']['speech']
+                    assert speech and speech != 'Synthetische Modellrückfrage.', speech
+                    now = ha_dt.now()
+                    if 'Datum' in phrase:
+                        # Accept a midnight rollover between intent and assertion.
+                        expected = {'Es ist ' + format_date(day, "EEEE 'der' d. MMMM yyyy", locale='de')
+                                    for day in (now.date(), (now - timedelta(seconds=2)).date())}
+                    else:
+                        expected = {'Es ist ' + moment.strftime('%H:%M')
+                                    for moment in (now, now - timedelta(seconds=2))}
+                    assert speech in expected, (speech, expected)
+                    return speech
+                for phrase in ('Wie spät ist es?', 'Welches Datum haben wir heute?',
+                               'Ich hab gefragt, wie spät es ist.',
+                               'Ich wollte wissen, welches Datum wir heute haben.'):
+                    before = len(calls)
+                    speech = expect_local(await clock_run(phrase), before, phrase)
+                    print('PASS actual HA CONTROL consumer', phrase, speech, flush=True)
+                async def begin_followup():
+                    result = await clock_run('Erzähle mir eine Geschichte.')
+                    assert result['processed_locally'] is False
+                    assert result['intent_output']['continue_conversation'] is True
+                    return result['intent_output']['conversation_id']
+                for phrase in ('Wie spät ist es?', 'Ich hab gefragt, wie spät es ist.',
+                               'Welches Datum haben wir heute?',
+                               'Ich wollte wissen, welches Datum wir heute haben.'):
+                    cid = await begin_followup()
+                    before = len(calls)
+                    result = await clock_run(phrase, cid)
+                    assert result['intent_output']['conversation_id'] == cid
+                    speech = expect_local(result, before, phrase)
+                    print('PASS actual HA clock continuation', phrase, speech, flush=True)
+                for phrase in ('Wie spät ist es in Tokio?', 'Wie spät ist es morgen?',
+                               'Ich habe nicht gefragt, wie spät es ist.',
+                               'Schalte das Licht aus.'):
+                    cid = await begin_followup()
+                    before = len(calls)
+                    result = await clock_run(phrase, cid)
+                    assert result['processed_locally'] is False
+                    assert len(calls) == before + 1 and calls[-1] == phrase
+                cid = await begin_followup()
+                before = len(calls)
+                assert await clock_run('Wie spät ist es?', cid, token=tokens[1],
+                                       expected_error='intent-unauthorized') == 'intent-unauthorized'
+                assert len(calls) == before
+                print('PASS actual HA clock continuation negative cases and foreign session denied', flush=True)
+                # Do not let the additional synthetic pipeline alter the
+                # separate persistent memory policy after the restart.
+                await clock_store.async_delete_item(clock_pipe.id)
+                await hass.async_block_till_done()
         finally:
             await hass.async_stop(force=True)
 
