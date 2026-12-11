@@ -37,7 +37,8 @@ CORE_FILES = ("__init__.py", "manifest.json", "llm.py", "grabowski_client.py",
               "chatgpt_client.py", "radio.py")
 MEMORY_FILES = ("conversation_memory.py", "assist_memory.py")
 FAMILY_FILES = ("family_read.py",)
-FILES = CORE_FILES + MEMORY_FILES + FAMILY_FILES
+SERVICE_FILES = ("services.yaml",)
+FILES = CORE_FILES + MEMORY_FILES + FAMILY_FILES + SERVICE_FILES
 GRAMMAR = "assist_profile/native_commands.yaml"
 HANDLERS = "assist_profile/native_intent_scripts.yaml"
 SENDER_FILES = {
@@ -91,6 +92,12 @@ def validate_release(files):
     manifest = json.loads(files["manifest.json"])
     if not isinstance(manifest, dict) or manifest.get("domain") != "nabu_web":
         raise ValueError("manifest domain is not nabu_web")
+    # Earlier releases remain legitimate rollback targets. The current
+    # component includes native HA service descriptions in its package.
+    services = files.get("services.yaml")
+    if manifest.get("version") not in ("0.1.0", "0.2.0", "0.3.0"):
+        if not isinstance(services, bytes) or not services.strip():
+            raise ValueError("missing or empty service descriptions")
     # Earlier releases remain legitimate rollback targets. A new release
     # requires its complete package, not a silently missing family module.
     family_present = files.get("family_read.py")
@@ -362,6 +369,9 @@ def smoke():
     run("podman", "exec", CONTAINER, "python", "-B", "-X",
         "pycache_prefix=/tmp/nabu-deploy-import", "-c",
         "import sys; sys.path.insert(0, '/config'); "
+        "from pathlib import Path; import yaml; "
+        "meta=Path('/config/custom_components/nabu_web/services.yaml'); "
+        "assert not meta.exists() or isinstance(yaml.safe_load(meta.read_text()), dict); "
         "import custom_components.nabu_web.llm as n; "
         "result=n.async_get_tools(None,None,n.LLM_API_ASSIST); "
         "names={t.name for t in result.tools}; "

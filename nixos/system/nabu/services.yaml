@@ -1,0 +1,120 @@
+conversation_history:
+  name: Gesprächshistorie
+  description: Liest Beiträge ausschließlich des angemeldeten freigegebenen Kontos.
+  fields:
+    start:
+      name: Beginn
+      description: Einschließlich dieses ISO-8601-Zeitpunkts mit Zeitzone.
+      required: true
+      example: "2026-12-10T00:00:00+01:00"
+    end:
+      name: Ende
+      description: Ausschließlich dieses ISO-8601-Zeitpunkts mit Zeitzone.
+      required: true
+      example: "2026-12-11T00:00:00+01:00"
+    text:
+      name: Suchtext
+      description: Optionaler Textfilter.
+    limit:
+      name: Höchstzahl
+      description: 1 bis 100 Beiträge, standardmäßig 50.
+    speaker_ref:
+      name: Sprecher
+      description: Optionaler freiwilliger lokaler Bezeichner.
+    speaker_source:
+      name: Herkunft der Zuordnung
+      description: Optionaler Filter für die Herkunft des Sprecherlabels.
+
+conversation_briefing:
+  name: Gesprächsbriefing
+  description: Erstellt eine private Übersicht des angemeldeten freigegebenen Kontos.
+  fields:
+    days:
+      name: Tage
+      description: 1 bis 31 Tage, standardmäßig heute und gestern; nicht mit Beginn oder Ende kombinieren.
+    start:
+      name: Beginn
+      description: ISO-8601-Zeitpunkt mit Zeitzone; zusammen mit Ende statt Tage.
+    end:
+      name: Ende
+      description: ISO-8601-Zeitpunkt mit Zeitzone; zusammen mit Beginn statt Tage.
+
+set_conversation_speaker:
+  name: Sprecherzuordnung korrigieren
+  description: Ändert freiwillig das Sprecherlabel eines eigenen Beitrags, ohne Identität oder Berechtigungen zu ändern.
+  fields:
+    turn_id:
+      name: Beitrags-ID
+      description: ID eines eigenen gespeicherten Gesprächsbeitrags.
+      required: true
+    speaker_ref:
+      name: Sprecherlabel
+      description: Lokaler Bezeichner oder YAML-null, um die Zuordnung zurückzunehmen.
+      required: true
+
+delete_conversation_turn:
+  name: Gesprächsbeitrag löschen
+  description: Entfernt einen ausdrücklich ausgewählten eigenen Beitrag aus dem aktiven Speicher.
+  fields:
+    turn_id:
+      name: Beitrags-ID
+      description: ID des zu löschenden eigenen Gesprächsbeitrags.
+      required: true
+
+personal_memory_put:
+  name: Persönliche Erinnerung speichern
+  description: Legt eine eigene benannte Erinnerung an oder aktualisiert sie versionsgebunden.
+  fields:
+    topic:
+      name: Thema
+      description: Name der Erinnerung.
+      required: true
+    value:
+      name: Inhalt
+      description: Zu speichernder Inhalt.
+      required: true
+    expected_version:
+      name: Erwartete Version
+      description: Explizit YAML-null bei Neuanlage, sonst die zuletzt gelesene Versionsnummer.
+      required: true
+    source_turn_id:
+      name: Quellbeitrag
+      description: Optionaler eigener Gesprächsbeitrag als Herkunft.
+    kind:
+      name: Art
+      description: Optionale Art der Erinnerung gemäß bestehendem Speichervertrag.
+
+personal_memory_search:
+  name: Persönliche Erinnerungen suchen
+  description: Liest ausschließlich Erinnerungen des angemeldeten freigegebenen Kontos.
+  fields:
+    text:
+      name: Suchtext
+      description: Optionaler Textfilter.
+    limit:
+      name: Höchstzahl
+      description: Optionale Begrenzung der Ergebnisse, standardmäßig 20.
+
+personal_memory_delete:
+  name: Persönliche Erinnerung löschen
+  description: Entfernt eine eigene Erinnerung nur bei passender Versionsnummer.
+  fields:
+    topic:
+      name: Thema
+      description: Name der zu löschenden Erinnerung.
+      required: true
+    expected_version:
+      name: Erwartete Version
+      description: Zuletzt gelesene Versionsnummer.
+      required: true
+
+family_read:
+  name: Gemeinsame Familienübersicht
+  description: Liest nur gemeinsame Daten aus Familiengewebe über die freigegebene Kontenzuordnung.
+  fields:
+    group:
+      name: Bereich
+      description: all, events, tasks oder shopping.
+    days:
+      name: Zeitraum
+      description: 1, 7 oder 31 Tage.

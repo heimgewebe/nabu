@@ -355,10 +355,10 @@ def evaluation_prompt():
     return "\n".join((SYS, registered_nabu_prompt(), PROMPT_ADDENDUM))
 
 
-def chat(model, prompt, history, tools, timeout, options=None):
+def chat(model, prompt, history, tools, timeout, options=None, *, think=THINK):
     messages = [{"role": "system", "content": evaluation_prompt()}, *history, {"role": "user", "content": prompt}]
     payload = {"model": model, "messages": messages, "tools": tools, "stream": False,
-               "think": THINK, "keep_alive": KEEP_ALIVE,
+               "think": think, "keep_alive": KEEP_ALIVE,
                "options": dict(EVAL_OPTIONS if options is None else options)}
     started = time.monotonic()
     response = http_json("/api/chat", payload, timeout=timeout)
@@ -471,7 +471,7 @@ def private_jsonl(directory, stem):
     path = directory / (stem + ".jsonl")
     return path, path.open("x", encoding="utf-8")
 
-def run(mode, model, timeout, output_dir):
+def run(mode, model, timeout, output_dir, *, think=THINK):
     fixture, tools = validate_fixture()
     fixed = {"case_set_sha256": digest(fixture), "tool_schema_sha256": digest(tools),
              "nabu_source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
@@ -479,7 +479,7 @@ def run(mode, model, timeout, output_dir):
              "assist_profile_sha256": hashlib.sha256(PROFILE_PATH.read_bytes()).hexdigest(),
              "requested_model": model,
              "public_tool_prompt_sha256": hashlib.sha256(registered_nabu_prompt().encode()).hexdigest(),
-             "options": dict(EVAL_OPTIONS), "think": THINK, "keep_alive": KEEP_ALIVE,
+             "options": dict(EVAL_OPTIONS), "think": think, "keep_alive": KEEP_ALIVE,
              "scope": "direct Ollama; versioned Assist profile; synthetic public prompt and temperature=0; no private HA prompt or live device schemas; tools never executed; no HA authentication"}
     if mode == "check":
         print(json.dumps({"ok": True, "cases": len(fixture), "families": len(GROUPS), **fixed}, sort_keys=True))
@@ -488,13 +488,15 @@ def run(mode, model, timeout, output_dir):
     if mode == "smoke":
         failures = 0
         for case in DEVELOPMENT_SMOKE:
-            response, seconds = chat(model, case["prompt"], [], tools, timeout)
+            response, seconds = chat(model, case["prompt"], [], tools, timeout, think=think)
             message = response.get("message") or {}
             got, args, answer = selection(message)
             raw_calls = message.get("tool_calls") or []
             correct = score(case, got, args, answer, raw_calls)
             failures += not correct
             print(json.dumps({"smoke": case["expected"], "got": got, "correct": correct,
+                              "model": identity["name"], "model_digest": identity["digest"],
+                              "think": think, "load_s": round(response.get("load_duration", 0)/1e9, 3),
                               "tool_call_count": len(raw_calls), "seconds": seconds,
                               "expected_arguments": case.get("expected_arguments", {}),
                               "args": args}, ensure_ascii=False))
@@ -520,7 +522,7 @@ def run(mode, model, timeout, output_dir):
                    "alternates": case["alternates"],
                    "expected_arguments": case.get("expected_arguments", {})}
             try:
-                response, duration = chat(model, case["prompt"], case["history"], tools, timeout)
+                response, duration = chat(model, case["prompt"], case["history"], tools, timeout, think=think)
                 message = response.get("message") or {}
                 raw_calls = message.get("tool_calls") or []
                 # Store raw calls before parsing: malformed or additional calls
@@ -591,12 +593,14 @@ def main():
     choice.add_argument("--smoke", action="store_const", const="smoke", dest="mode")
     choice.add_argument("--run", action="store_const", const="run", dest="mode")
     parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--think", action=argparse.BooleanOptionalAction, default=THINK,
+                        help="Override the versioned profile thinking option for comparison only")
     parser.add_argument("--timeout", type=int, default=95)
     parser.add_argument("--output-dir", type=Path, default=RESULT_DIR)
     args = parser.parse_args()
     if args.timeout < 5 or args.timeout > 240:
         parser.error("--timeout must be 5..240 seconds")
-    sys.exit(run(args.mode, args.model, args.timeout, args.output_dir))
+    sys.exit(run(args.mode, args.model, args.timeout, args.output_dir, think=args.think))
 
 if __name__ == "__main__":
     main()
