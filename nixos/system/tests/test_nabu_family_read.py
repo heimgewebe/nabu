@@ -122,6 +122,9 @@ class Contract(unittest.TestCase):
             data={"intent_output": {"conversation_id": "chat", "response": {
                 "response_type": "query_answer", "speech": {"plain": {"speech": "synthetic family"}}}}}))
         self.assertEqual(capture.pending, {})
+        self.assertIsNone(capture.observe(**args, event_type="intent-start",
+            data={"engine": family.FAMILY_FULL_ENGINE, "conversation_id": "chat", "intent_input": "Familiengewebe Aufgaben"}))
+        self.assertEqual(capture.pending, {})
 
 
 class RealTLS(unittest.IsolatedAsyncioTestCase):

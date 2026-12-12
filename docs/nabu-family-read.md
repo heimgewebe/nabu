@@ -138,13 +138,15 @@ entgegen:
 
 Anlage verlangt explizite Sichtbarkeit und eine Operations-UUID; Änderung
 zusätzlich die eindeutige Objekt-ID und gelesene Revision. Vorbereitung
-bindet die Termin-ID, dessen Revision, Titel, Vorlauf und Sichtbarkeit.
+bindet die Termin-ID, dessen Revision, Titel, Vorlauf und die vom Termin geerbte Sichtbarkeit.
 Fachfeldregeln, Eigentum, Haushaltssichtbarkeit und Transaktionen bleiben
 ausschließlich beim Familiengewebe-Backend. Es gibt keinen lokalen
 Familien-Datenspeicher, keine Admin-Credentials, keinen beliebigen Ziel-URL,
 keine Weiterleitung an einen allgemeinen Modell- oder Webtool-Kontext.
 Bei unklarem Schreibausgang wird einmal der vorhandene Operationsstatus
-gelesen, der POST wird nicht wiederholt.
+gelesen, der POST wird nicht wiederholt. Ein noch nicht beobachteter Beleg
+beweist keinen fehlgeschlagenen Schreibvorgang. Bei unklarem Ausgang nennt
+NABU die Operations-ID; vor einer neuen Anlage den Eintrag prüfen.
 
 Der native lokale Assist-Pfad nutzt die bestehende HA-Konto- und
 Sitzungsprüfung, freigegebene Pipeline, lokale STT und gegebenenfalls Piper.
@@ -160,7 +162,7 @@ Geteilte Satelliten bleiben ausgeschlossen. Explizite Befehlsformen:
 - Familiengewebe Aufgabe Fahrrad prüfen erledigen
 - Familiengewebe Aufgabe Fahrrad prüfen übernehmen
 - Familiengewebe Einkauf Milch ändern Menge 2 Liter
-- Familiengewebe Terminserie Werkstatt ab 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4
+- Familiengewebe ganze Terminserie Werkstatt Suchdatum 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4
 - Familiengewebe Terminvorkommen Werkstatt am 2026-12-13 ändern Zeit 10:00 bis 11:00
 - Familiengewebe Termin Werkstatt am 2026-12-13 absagen
 - Familiengewebe Termin Werkstatt am 2026-12-13 vorbereiten 2 Tage vorher Werkzeug holen
@@ -168,8 +170,12 @@ Geteilte Satelliten bleiben ausgeschlossen. Explizite Befehlsformen:
 Eine Suche mit mehreren, abgeschnittenen oder nicht exakt passenden
 Einträgen wird nicht als Schreibziel verwendet. Nicht unterstützte
 explizite Familiengewebe-Sprachbefehle werden ohne Mutation abgewiesen.
-Bei Serien wird ab dem angegebenen Datum in der begrenzten Kalenderprojektion
-nach einer eindeutigen Definition gesucht. Wiederherstellen und Zurücksetzen
+Bei Befehlen mit „ganze Terminserie“ und „Suchdatum“ wird ab dem Suchdatum
+in der begrenzten Kalenderprojektion nach einer eindeutigen Definition gesucht.
+Die Änderung betrifft ausdrücklich die gesamte Serie, nicht nur künftige
+Vorkommen. „Ab Datum“ wird nicht als Serienänderung interpretiert.
+Unmarkierte Alltagssätze werden nur für freigegebene lokale Vollassistenz-
+Konten und Pipelines übernommen. Wiederherstellen und Zurücksetzen
 verwenden das ursprüngliche Vorkommensdatum. Ohne sichtbare eindeutige Serie
 ist die strukturierte Serviceoberfläche mit exakter ID erforderlich.
 Freie mehrdeutige natürliche Sprache und akustische Erkennung sind nicht

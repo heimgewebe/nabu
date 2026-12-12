@@ -77,6 +77,14 @@ class RequestTest(unittest.TestCase):
                     data["item_id"] = ITEM
                 self.assertEqual(family.full_request(data)[0], "GET")
 
+    def test_ambiguous_series_and_natural_scope(self):
+        self.assertEqual(("unsupported",), family.native_full_query(
+            "Familiengewebe Terminserie Werkstatt ab 2026-12-13 löschen"))
+        self.assertEqual(("unsupported",), family.native_full_query(
+            "Familiengewebe Terminserie Werkstatt ab 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4"))
+        self.assertIsNone(family.native_full_query("Welche Aufgaben habe ich?", allow_natural=False))
+        self.assertEqual(("search", "task"), family.native_full_query("Welche Aufgaben habe ich?"))
+
     def test_strict_envelope(self):
         good = mutation(done=True)
         for data in (good | {"owner": "bob"}, good | {"url": "https://invalid.example"},
@@ -112,6 +120,8 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                                                                     family.FamilyUnavailable()])) as http:
             self.assertEqual((await self.execute(request))["status"], "unknown")
             self.assertEqual([x.args[2] for x in http.await_args_list], ["POST", "GET"])
+        with patch.object(family, "full_http", AsyncMock(side_effect=[family.FamilyUnavailable(), receipt | {"item_id": OP}])):
+            self.assertEqual((await self.execute(request))["status"], "unknown")
         with patch.object(family, "full_http", AsyncMock(side_effect=family.FullRejected())) as http:
             with self.assertRaises(family.FullRejected):
                 await self.execute(request)
@@ -134,7 +144,7 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
     async def test_voice_add_and_unique_target(self):
         execute = AsyncMock(return_value={"operation_id": OP})
         command = family.native_full_query("Setze Milch auf unsere Einkaufsliste!")
-        self.assertIn("bestätigt", await family.full_voice(execute, command))
+        self.assertEqual("Familiengewebe hat die Änderung bestätigt.", await family.full_voice(execute, command))
         request = execute.await_args.args[0]
         self.assertEqual(request["fields"], {"title": "Milch"})
         self.assertEqual(request["visibility"], "shared")
@@ -145,13 +155,24 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Nichts geändert", await family.full_voice(execute, command))
             self.assertEqual(execute.await_count, 1)
         execute = AsyncMock(side_effect=[{"items": [row()], "truncated": False}, {"operation_id": OP}])
-        self.assertIn("bestätigt", await family.full_voice(execute, command))
+        self.assertEqual("Familiengewebe hat die Änderung bestätigt.", await family.full_voice(execute, command))
         request = execute.await_args.args[0]
         self.assertEqual((request["item_id"], request["revision"], request["done"]), (ITEM, 3, True))
         execute = AsyncMock()
         with self.assertRaises(ValueError):
             await family.full_voice(execute, family.native_full_query("Setze nicht Milch auf unsere Einkaufsliste"))
         execute.assert_not_awaited()
+
+    async def test_voice_reject_and_uncertain_are_not_success(self):
+        command = family.native_full_query("Setze Milch auf unsere Einkaufsliste")
+        execute = AsyncMock(side_effect=family.FullRejected())
+        self.assertIn("abgelehnt", await family.full_voice(execute, command))
+        execute.assert_awaited_once()
+        execute = AsyncMock(return_value={"status": "not_observed"})
+        speech = await family.full_voice(execute, command)
+        self.assertIn("nicht sicher bestätigt", speech)
+        self.assertIn(execute.await_args.args[0]["operation_id"], speech)
+        execute.assert_awaited_once()
 
     async def test_event_create_with_explicit_date(self):
         execute = AsyncMock(return_value={"operation_id": OP})
@@ -169,14 +190,14 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         definition = {"id": ITEM, "title": "Werkstatt", "revision": 3,
                       "owned": True, "visibility": "private", "start": day}
         for phrase, action, fields in (
-            ("Familiengewebe Terminserie Werkstatt ab 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4",
+            ("Familiengewebe ganze Terminserie Werkstatt Suchdatum 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4",
              "update", {"frequency": "weekly", "repeat_count": 4}),
             ("Familiengewebe Terminvorkommen Werkstatt am 2026-12-13 ändern Zeit 10:00 bis 11:00",
              "edit_occurrence", {"start_time": "10:00", "end_time": "11:00", "zone": "Europe/Berlin"}),
             ("Familiengewebe Termin Werkstatt am 2026-12-13 absagen", "cancel", None),
             ("Familiengewebe Termin Werkstatt am 2026-12-13 wiederherstellen", "restore", None),
             ("Familiengewebe Termin Werkstatt am 2026-12-13 zurücksetzen", "reset_occurrence", None),
-            ("Familiengewebe Terminserie Werkstatt ab 2026-12-13 löschen", "remove", None),
+            ("Familiengewebe ganze Terminserie Werkstatt Suchdatum 2026-12-13 löschen", "remove", None),
             ("Familiengewebe Termin Werkstatt am 2026-12-13 vorbereiten 2 Tage vorher Werkzeug holen",
              "prepare", {"title": "Werkzeug holen", "lead_days": 2}),
         ):
@@ -184,7 +205,8 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                 execute = AsyncMock(side_effect=[{"events": {"items": [event], "truncated": False}},
                                                  {"event": definition}, {"operation_id": OP}])
                 speech = await family.full_voice(execute, family.native_full_query(phrase))
-                self.assertIn("bestätigt", speech)
+                self.assertEqual(speech, "Familiengewebe hat die Änderung der gesamten Terminserie bestätigt."
+                                 if action in ("remove", "update") else "Familiengewebe hat die Änderung bestätigt.")
                 data = execute.await_args.args[0]
                 self.assertEqual(data["action"], action)
                 self.assertEqual(data["revision"], 3)
@@ -205,7 +227,7 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_list_edit_and_no_multi_command(self):
         execute = AsyncMock(side_effect=[{"items": [row()], "truncated": False}, {"operation_id": OP}])
-        self.assertIn("bestätigt", await family.full_voice(execute, family.native_full_query(
+        self.assertEqual("Familiengewebe hat die Änderung bestätigt.", await family.full_voice(execute, family.native_full_query(
             "Familiengewebe Einkauf Synthetic milk ändern Menge 2 Liter")))
         self.assertEqual(execute.await_args.args[0]["fields"], {"quantity": "2 Liter"})
         self.assertEqual(family.full_request(execute.await_args.args[0])[0], "POST")
@@ -279,13 +301,14 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, modules):
             self.assertTrue(memory.install_private_recall(hass, None, None))
         async def invoke(owner="alice", pipeline="local", satellite=None, tts="tts.piper",
-                         stt=memory.LOCAL_MEMORY_STT, agent=memory.LOCAL_MEMORY_AGENT, device=None):
+                         stt=memory.LOCAL_MEMORY_STT, agent=memory.LOCAL_MEMORY_AGENT, device=None,
+                         phrase="Familiengewebe gemeinsame Einkauf anlegen Milch"):
             proc = Processor()
             proc.host = types.SimpleNamespace(hass=hass, context=types.SimpleNamespace(user_id=owner),
                 satellite_id=satellite, device_id=device, end_stage="tts", process_event=events.append,
                 pipeline=types.SimpleNamespace(id=pipeline, tts_engine=tts, stt_engine=stt,
                                                conversation_language="de", conversation_engine=agent))
-            return await proc.recognize_intent("Setze Milch auf unsere Einkaufsliste", "session", None)
+            return await proc.recognize_intent(phrase, "session", None)
         for changes in ({"owner": "bob"}, {"pipeline": "other"}, {"satellite": "shared"},
                         {"tts": "tts.cloud"}, {"stt": "stt.cloud"}, {"agent": "conversation.other"}):
             self.assertNotIn("bestätigt", (await invoke(**changes))[0])
@@ -300,7 +323,12 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"homeassistant.helpers": types.SimpleNamespace(entity_registry=registry)}):
             self.assertNotIn("bestätigt", (await invoke(device="shared"))[0])
         operation.assert_not_awaited()
-        self.assertIn("bestätigt", (await invoke())[0])
+        self.assertEqual("Familiengewebe hat die Änderung bestätigt.", (await invoke())[0])
         operation.assert_awaited_once()
         self.assertEqual(events[-2][1]["engine"], family.FAMILY_FULL_ENGINE)
         self.assertEqual(delegated, [])
+        ordinary = "Setze Milch auf unsere Einkaufsliste"
+        self.assertEqual(("ordinary", False), await invoke(owner="bob", phrase=ordinary))
+        self.assertEqual(("ordinary", False), await invoke(pipeline="other", phrase=ordinary))
+        self.assertEqual(delegated, [ordinary, ordinary])
+        self.assertEqual(operation.await_count, 1)

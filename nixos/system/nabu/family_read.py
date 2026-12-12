@@ -541,7 +541,7 @@ async def full_operation(policy, device, data):
                     "operation_id": payload["operation_id"], "status": "unknown"}
 
 
-def native_full_query(text):
+def native_full_query(text, *, allow_natural=True):
     """Explicit local family commands, before the general model/chat log.
 
     Recognized but unsupported/ambiguous commands fail closed. No inferred
@@ -556,7 +556,7 @@ def native_full_query(text):
     if len(phrase) > 400:
         return ("unsupported",) if lower.startswith("familiengewebe ") else None
     shared_add = re.fullmatch(r"(?:bitte )?setze (.+?) auf unsere einkaufsliste", phrase, re.IGNORECASE)
-    if shared_add:
+    if allow_natural and shared_add:
         return ("create", "shopping", shared_add.group(1), "shared")
     natural_reads = {
         "was steht heute in meinem kalender": ("search", "event", "heute"),
@@ -566,7 +566,7 @@ def native_full_query(text):
         "welche aufgaben habe ich": ("search", "task"),
         "welche aufgaben habe ich noch": ("search", "task"),
     }
-    if lower in natural_reads:
+    if allow_natural and lower in natural_reads:
         return natural_reads[lower]
     if not lower.startswith("familiengewebe "):
         return None
@@ -603,16 +603,16 @@ def native_full_query(text):
         return ({"absagen": "cancel", "wiederherstellen": "restore",
                  "zurücksetzen": "reset_occurrence", "anzeigen": "get"}[occurrence[3].casefold()],
                 "event", occurrence[1], occurrence[2].casefold())
-    event_remove = re.fullmatch(r"terminserie (.+?) ab (heute|morgen|\d{4}-\d{2}-\d{2}) löschen",
+    event_remove = re.fullmatch(r"ganze terminserie (.+?) suchdatum (heute|morgen|\d{4}-\d{2}-\d{2}) löschen",
                                 command, re.IGNORECASE)
     if event_remove:
         return ("remove", "event", event_remove[1], event_remove[2].casefold())
     event_edit = re.fullmatch(
-        r"(terminserie|terminvorkommen) (.+?) (?:ab|am) (heute|morgen|\d{4}-\d{2}-\d{2}) ändern (\S+) (.+)",
+        r"(ganze terminserie|terminvorkommen) (.+?) (suchdatum|am) (heute|morgen|\d{4}-\d{2}-\d{2}) ändern (\S+) (.+)",
         command, re.IGNORECASE)
-    if event_edit:
-        return ("update" if event_edit[1].casefold() == "terminserie" else "edit_occurrence",
-                "event", event_edit[2], event_edit[3].casefold(), event_edit[4].casefold(), event_edit[5])
+    if event_edit and ((event_edit[1].casefold() == "ganze terminserie") == (event_edit[3].casefold() == "suchdatum")):
+        return ("update" if event_edit[1].casefold() == "ganze terminserie" else "edit_occurrence",
+                "event", event_edit[2], event_edit[4].casefold(), event_edit[5].casefold(), event_edit[6])
     list_edit = re.fullmatch(r"(aufgabe|einkauf) (.+?) ändern (\S+) (.+)", command, re.IGNORECASE)
     if list_edit:
         return ("update", "task" if list_edit[1].casefold() == "aufgabe" else "shopping",
@@ -814,11 +814,17 @@ async def full_voice(execute, command):
             data["done"] = action == "completion"
         elif action == "update":
             data["fields"] = _voice_fields(kind, command[3], command[4])
-    result = await execute(data)
+    try:
+        result = await execute(data)
+    except FullRejected:
+        return "Familiengewebe hat die Änderung abgelehnt. Bitte den aktuellen Eintrag prüfen."
     if result.get("status") == "committed" or result.get("replayed") is True:
         return "Die Operation wurde registriert. Der aktuelle Eintrag ist nicht erneut bestätigt."
     if result.get("status") in ("unknown", "not_observed"):
-        return "Änderung nicht sicher bestätigt. Bitte erst den Eintrag prüfen, nicht erneut anlegen."
+        return ("Änderung nicht sicher bestätigt. Bitte erst den Eintrag prüfen, nicht erneut anlegen. "
+                "Operations-ID: " + op)
+    if kind == "event" and action in ("remove", "update"):
+        return "Familiengewebe hat die Änderung der gesamten Terminserie bestätigt."
     return "Familiengewebe hat die Änderung bestätigt."
 
 

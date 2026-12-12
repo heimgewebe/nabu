@@ -510,9 +510,13 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         family = getattr(hass, "data", {}).get(FAMILY_READ)
         family_query = native_family_query(intent_input) if family is not None else None
         full = getattr(hass, "data", {}).get(FAMILY_ASSIST)
-        # Intercept explicit full commands whenever the family integration is
-        # active, including denied requests. Never fall through to the model.
-        full_query = native_full_query(intent_input) if family is not None else None
+        # Explicit family commands fail closed. Ordinary language is claimed
+        # only for an account and local pipeline configured for full assistance.
+        natural_full = (full is not None and full[0].permits_full(host.context.user_id, host.pipeline.id)
+                        and host.pipeline.conversation_engine == LOCAL_MEMORY_AGENT
+                        and getattr(host.pipeline, "stt_engine", None) in (None, LOCAL_MEMORY_STT))
+        full_query = (native_full_query(intent_input, allow_natural=natural_full)
+                      if family is not None else None)
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
         forget_topic = (_native_forget_topic(intent_input)
                         if policy is not None and policy.semantic_memory and forget_named is not None
