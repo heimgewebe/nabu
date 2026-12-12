@@ -71,8 +71,19 @@ class Contract(unittest.TestCase):
         self.assertIsNone(family.native_family_query("Lösche den Familienkalender"))
         self.assertIsNone(family.native_family_query("Was steht auf der Einkaufsliste?"))
 
+    def test_unexpected_private_row_aborts_projection(self):
+        for kind in family.GROUPS:
+            data = snapshot()
+            data[kind]["items"][0]["visibility"] = "private"
+            with self.assertRaises(ValueError):
+                family.project(data, DAY, 7, "all")
+
     def test_requested_natural_queries(self):
         for phrase, expected in (
+            ("Was steht heute bei uns an?", ("all", 1)),
+            ("Was steht morgen im Familienkalender?", ("tomorrow", 1)),
+            ("Welche Familienaufgaben sind überfällig?", ("overdue", 1)),
+            ("Was müssen wir noch einkaufen?", ("shopping", 7)),
             ("Gib mir eine Familienübersicht.", ("all", 7)),
             ("Was steht heute im Familienkalender?", ("events", 1)),
             ("Welche Termine haben wir in den nächsten sieben Tagen?", ("events", 7)),
@@ -164,7 +175,7 @@ class RealTLS(unittest.IsolatedAsyncioTestCase):
                     result = await family.fetch_snapshot(policy, policy.members["alice"], DAY, 7, "all")
                     self.assertIn("Synthetic task", family.speech(result))
                     self.assertEqual(calls[0][:3], ("/api/v1/widget/snapshot/",
-                        {"from": "2026-12-03", "days": "7"}, "GET"))
+                        {"from": "2026-12-03", "days": "7", "scope": "shared"}, "GET"))
                     self.assertEqual(calls[0][3], aiohttp.BasicAuth("device-" + "a"*32, "a"*43).encode())
                     self.assertIsNone(calls[0][4])
                     for mode in ("redirect", "revoked", "oversize"):
@@ -178,6 +189,32 @@ class RealTLS(unittest.IsolatedAsyncioTestCase):
 
 
 class ServiceAuthorization(unittest.IsolatedAsyncioTestCase):
+    async def test_berlin_tomorrow_and_overdue(self):
+        hass = types.SimpleNamespace(data={}, services=types.SimpleNamespace(async_register=lambda *a, **k: None),
+            auth=types.SimpleNamespace(async_get_user=AsyncMock(
+                return_value=types.SimpleNamespace(is_active=True, system_generated=False))))
+        modules = {"homeassistant.core": types.SimpleNamespace(SupportsResponse=types.SimpleNamespace(ONLY=1)),
+                   "homeassistant.exceptions": types.SimpleNamespace(HomeAssistantError=Exception)}
+        cfg = configuration()
+        cfg["pipelines"] = []
+        with patch.dict(sys.modules, modules), patch.object(family, "fetch_snapshot", AsyncMock()) as fetch:
+            self.assertTrue(await family.async_setup_family(hass, cfg))
+            read = hass.data[family.FAMILY_READ][1]
+            now = family.datetime(2026, 12, 31, 23, 55, tzinfo=family.ZONE)
+            with patch.object(family, "datetime") as clock:
+                clock.now.return_value = now
+                await read("alice", *family.native_family_query("Familienkalender morgen"))
+                clock.now.assert_called_with(family.ZONE)
+                self.assertEqual(fetch.await_args.args[2:], (date(2027, 1, 1), 1, "events"))
+                fetch.return_value = {"tasks": {"items": [{"title":"task","due":d} for d in
+                                      (None, "2026-12-30", "2026-12-31", "2027-01-01")], "truncated":True}}
+                result = await read("alice", "overdue", 1)
+                self.assertEqual([r["due"] for r in result["tasks"]["items"]], ["2026-12-30"])
+                self.assertIn("unvollständig", family.speech(result))
+                with self.assertRaises(family.FamilyUnavailable):
+                    await read("other", "tomorrow", 1)
+                self.assertEqual(fetch.await_count, 2)
+
     async def test_service_uses_actual_context_not_arguments(self):
         registered = {}
         hass = types.SimpleNamespace(data={}, services=types.SimpleNamespace(

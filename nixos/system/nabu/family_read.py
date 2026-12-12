@@ -26,6 +26,12 @@ GROUPS = ("events", "tasks", "shopping")
 PHRASES = {
     "familienübersicht": ("all", 7),
     "gib mir eine familienübersicht": ("all", 7),
+    "was steht heute bei uns an": ("all", 1),
+    "was steht heute in der familie an": ("all", 1),
+    "familienkalender morgen": ("tomorrow", 1),
+    "was steht morgen im familienkalender": ("tomorrow", 1),
+    "welche familienaufgaben sind überfällig": ("overdue", 1),
+    "was müssen wir noch einkaufen": ("shopping", 7),
     "familienkalender heute": ("events", 1),
     "was steht heute im familienkalender": ("events", 1),
     "familienkalender nächste sieben tage": ("events", 7),
@@ -156,7 +162,7 @@ def project(raw, start, days, group):
         if type(invalid) is not int or invalid < 0:
             raise ValueError("invalid snapshot completeness")
         for row in source["items"]:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or row.get("visibility", "shared") != "shared":
                 raise ValueError("invalid snapshot entry")
             entry = {"title": _text(row.get("title"))}
             if kind == "events":
@@ -185,7 +191,7 @@ async def fetch_snapshot(policy, device, start, days, group):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8),
                 trust_env=False, cookie_jar=aiohttp.DummyCookieJar()) as session:
             async with session.get(policy.origin + "/api/v1/widget/snapshot/",
-                    params={"from": start.isoformat(), "days": str(days)},
+                    params={"from": start.isoformat(), "days": str(days), "scope": "shared"},
                     auth=aiohttp.BasicAuth(device.login, device.password),
                     headers={"Accept": "application/json"}, allow_redirects=False) as response:
                 if (response.status != 200 or response.content_type != "application/json"
@@ -206,12 +212,17 @@ def speech(result):
     if "events" in result:
         start = date.fromisoformat(result["from"])
         last = date.fromisoformat(result["to_exclusive"]) - timedelta(days=1)
-        segments.append("Gemeinsamer Kalender vom " + start.strftime("%d.%m.") + " bis " + last.strftime("%d.%m.") + ".")
+        if start == last:
+            segments.append("Gemeinsamer Kalender am " + start.strftime("%d.%m."))
+        else:
+            segments.append("Gemeinsamer Kalender vom " + start.strftime("%d.%m.") + " bis " + last.strftime("%d.%m."))
     remaining = 8
     incomplete = False
     for kind, label in (("events", "Termine"), ("tasks", "Offene Aufgaben"), ("shopping", "Einkauf")):
         if kind not in result:
             continue
+        if kind == "tasks" and result.get("overdue"):
+            label = "Überfällige Familienaufgaben"
         data = result[kind]
         rows = data["items"]
         incomplete = incomplete or data["truncated"] or len(rows) > remaining
@@ -261,7 +272,17 @@ async def async_setup_family(hass, config):
         user = await hass.auth.async_get_user(owner)
         if user is None or not user.is_active or user.system_generated:
             raise FamilyUnavailable()
-        return await fetch_snapshot(policy, policy.members[owner], datetime.now(ZONE).date(), days, group)
+        # Voice-only intents keep the service's existing input contract.
+        start = datetime.now(ZONE).date()
+        if group == "tomorrow":
+            return await fetch_snapshot(policy, policy.members[owner], start + timedelta(days=1), 1, "events")
+        if group == "overdue":
+            result = await fetch_snapshot(policy, policy.members[owner], start, 1, "tasks")
+            rows = result["tasks"]
+            rows["items"] = [r for r in rows["items"] if r["due"] and r["due"] < start.isoformat()]
+            result["overdue"] = True
+            return result
+        return await fetch_snapshot(policy, policy.members[owner], start, days, group)
 
     async def service(call):
         try:
