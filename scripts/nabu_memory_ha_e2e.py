@@ -60,7 +60,7 @@ async def main():
             assert pipes, 'no pipeline'
             pipe = pipes[0]
             print('pipeline engine', pipe.conversation_engine, flush=True)
-            assert await async_setup_component(hass, 'nabu_web', {'nabu_web': {'memory': {'owners': [a.id], 'pipelines': [pipe.id], 'native_briefings': True, 'semantic_memory': True}, 'family': {'origin': 'https://family.invalid', 'members': {a.id: {'login': 'device-' + 'a'*32, 'password': 'a'*43}}, 'pipelines': [pipe.id]}}})
+            assert await async_setup_component(hass, 'nabu_web', {'nabu_web': {'memory': {'owners': [a.id], 'pipelines': [pipe.id], 'native_briefings': True, 'semantic_memory': True}, 'family': {'origin': 'https://family.invalid', 'members': {a.id: {'login': 'device-' + 'a'*32, 'password': 'a'*43}}, 'full_members': {a.id: {'login': 'device-' + 'b'*32, 'password': 'b'*43}}, 'pipelines': [pipe.id]}}})
             await hass.async_start()
             await hass.async_block_till_done()
             from custom_components.nabu_web import llm as nabu_llm
@@ -346,6 +346,38 @@ async def main():
                     await assert_unchanged(row)
                     assert "nabu_web__family_read" not in available(own)
                 print("PASS authenticated HA family service and private Assist route, foreign account denial and no recapture", flush=True)
+                # Same real HA identity/HTTP machinery, isolated synthetic data.
+                from uuid import uuid4
+                full_item, full_op = str(uuid4()), str(uuid4())
+                async def full_fixture(policy, device, method, data):
+                    assert device is policy.full_members[a.id]
+                    if method == "GET":
+                        assert data["kind"] == "shopping"
+                        return {"schema_version": 1, "kind": "shopping", "truncated": False,
+                                "items": [{"id": full_item, "title": "Synthetic private milk",
+                                           "visibility": "private", "owned": True, "revision": 1,
+                                           "done": False}]}
+                    assert method == "POST" and data["operation_id"] == full_op
+                    return {"schema_version": 1, "kind": "shopping", "operation_id": full_op,
+                            "item": {"id": full_item, "title": "Synthetic private milk",
+                                     "visibility": "private", "owned": True, "revision": 2,
+                                     "done": True}}
+                with patch.object(family_read, "full_http", AsyncMock(side_effect=full_fixture)) as full_http:
+                    request = {"kind": "shopping", "action": "search"}
+                    status, result = await service(tokens[0], "family_assist", request)
+                    assert status == 200 and result["items"][0]["id"] == full_item
+                    status, result = await service(tokens[1], "family_assist", request)
+                    assert status == 500 and result is None
+                    request = {"kind": "shopping", "action": "completion", "item_id": full_item,
+                               "revision": 1, "done": True, "operation_id": full_op}
+                    status, result = await service(tokens[0], "family_assist", request)
+                    assert status == 200 and result["item"]["done"] is True
+                    status, result = await service(tokens[1], "family_assist", request)
+                    assert status == 500 and result is None
+                    assert full_http.await_count == 2
+                    assert "nabu_web__family_assist" not in available(own)
+                    await assert_unchanged(row)
+                print("PASS authenticated HA full service, revision-bound write, foreign denial and no recapture", flush=True)
                 assert await personal() == []
                 args = dict(topic='Lernen', value='Bilder helfen.', kind='preference')
                 assert (await memory('remember', **args))['saved'] is True

@@ -97,3 +97,84 @@ NABU-Paket aktualisieren, freigegebene Kontenzuordnung prüfen, echte
 TLS-Verbindung, Text- und Sprachdialoge, Fremd-/Satellitenverweigerung,
 Widerruf, Wiederanlauf und Recovery testen. Keine neuen Dienste, Schlüssel
 oder permanente Konfiguration für einen noch nicht erreichbaren Server.
+
+## Persönliche Vollassistenz (separates Opt-in)
+
+Der bisherige gemeinsame Lesezugriff behält seine eigenen read-only Gerätekennungen.
+Unter `nabu_web.family.full_members` werden ausschließlich ausdrücklich
+freigegebene HA-Benutzer-IDs auf eigene Familiengewebe-Gerätekennungen mit
+Scope `personal_full` abgebildet. `members` bleibt die getrennte
+gemeinsame Lesematrix (darf bei ausschließlich persönlicher Nutzung leer sein).
+Beispiel für die Konfiguration, keine echten Geheimnisse:
+
+```yaml
+family:
+  origin: https://familiengewebe.example
+  members: {}
+  full_members:
+    HA_USER_ID:
+      login: !secret family_full_login
+      password: !secret family_full_password
+  pipelines:
+    - LOCAL_PRIVATE_PIPELINE_ID
+  tts_engines:
+    - tts.piper
+```
+
+Die Zugangsdaten müssen im vorhandenen Familiengewebe-Geräteverfahren erzeugt,
+dem richtigen persönlichen Mitglied zugeordnet und separat widerrufbar sein.
+NABU erzeugt keine Gerätekennungen. Eine gemeinsame oder persönliche
+Widget-Kennung darf nicht für Vollassistenz umgewidmet werden.
+
+Der authentifizierte HA-Service `nabu_web.family_assist` nimmt die
+Fachoperationen des bestehenden Endpunkts `/api/v1/calendar-assistant/`
+entgegen:
+
+| Art | Lesen | Schreiben |
+| --- | --- | --- |
+| event | search, get, day_plan, operation | create, update, remove, cancel, restore, edit_occurrence, reset_occurrence |
+| task | search, get, operation | create, update, remove, completion, claim, release, prepare |
+| shopping | search, get, operation | create, update, remove, completion |
+
+Anlage verlangt explizite Sichtbarkeit und eine Operations-UUID; Änderung
+zusätzlich die eindeutige Objekt-ID und gelesene Revision. Vorbereitung
+bindet die Termin-ID, dessen Revision, Titel, Vorlauf und Sichtbarkeit.
+Fachfeldregeln, Eigentum, Haushaltssichtbarkeit und Transaktionen bleiben
+ausschließlich beim Familiengewebe-Backend. Es gibt keinen lokalen
+Familien-Datenspeicher, keine Admin-Credentials, keinen beliebigen Ziel-URL,
+keine Weiterleitung an einen allgemeinen Modell- oder Webtool-Kontext.
+Bei unklarem Schreibausgang wird einmal der vorhandene Operationsstatus
+gelesen, der POST wird nicht wiederholt.
+
+Der native lokale Assist-Pfad nutzt die bestehende HA-Konto- und
+Sitzungsprüfung, freigegebene Pipeline, lokale STT und gegebenenfalls Piper.
+Geteilte Satelliten bleiben ausgeschlossen. Explizite Befehlsformen:
+
+- Familiengewebe Tagesplan morgen
+- Familiengewebe Termine
+- Familiengewebe Aufgaben
+- Familiengewebe Einkaufsliste
+- Setze Milch auf unsere Einkaufsliste
+- Familiengewebe private Aufgabe anlegen Fahrrad prüfen
+- Familiengewebe gemeinsamen Termin anlegen Werkstatt am 2026-12-13 von 10:00 bis 11:00
+- Familiengewebe Aufgabe Fahrrad prüfen erledigen
+- Familiengewebe Aufgabe Fahrrad prüfen übernehmen
+- Familiengewebe Einkauf Milch ändern Menge 2 Liter
+- Familiengewebe Terminserie Werkstatt ab 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4
+- Familiengewebe Terminvorkommen Werkstatt am 2026-12-13 ändern Zeit 10:00 bis 11:00
+- Familiengewebe Termin Werkstatt am 2026-12-13 absagen
+- Familiengewebe Termin Werkstatt am 2026-12-13 vorbereiten 2 Tage vorher Werkzeug holen
+
+Eine Suche mit mehreren, abgeschnittenen oder nicht exakt passenden
+Einträgen wird nicht als Schreibziel verwendet. Nicht unterstützte
+explizite Familiengewebe-Sprachbefehle werden ohne Mutation abgewiesen.
+Bei Serien wird ab dem angegebenen Datum in der begrenzten Kalenderprojektion
+nach einer eindeutigen Definition gesucht. Wiederherstellen und Zurücksetzen
+verwenden das ursprüngliche Vorkommensdatum. Ohne sichtbare eindeutige Serie
+ist die strukturierte Serviceoberfläche mit exakter ID erforderlich.
+Freie mehrdeutige natürliche Sprache und akustische Erkennung sind nicht
+allein durch diese expliziten Grammatikformen abgenommen.
+
+Aktive Konfiguration, kontoübergreifende Negativtests am realen privaten
+Endpunkt sowie eine tatsächlich gehörte Sprachantwort und ein fachlicher
+Readback sind getrennte Produktivabnahmen.
