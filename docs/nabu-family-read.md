@@ -49,7 +49,15 @@ Berliner Datum. Termine werden gemeinsam und zeitlich begrenzt gelesen,
 Aufgaben und Einkauf sind die offenen gemeinsamen Einträge. Keine privaten
 Einträge, Beschreibungen, Objekt-IDs oder Zugangsdaten in der Antwort.
 
+Der Abruf setzt `scope=shared` voraus. Erst nach Auslieferung der zugehörigen
+Familiengewebe-Unterstützung aktivieren. Ein persönlicher Schlüssel wird
+abgewiesen. Es gibt keinen Rückfall auf einen weniger eingeschränkten Abruf.
+
 Explizite Assist-Phrasen (ohne allgemeine LLM-Verarbeitung):
+- Was steht heute bei uns an? (heutige Termine und offene Listen)
+- Familienkalender morgen / Was steht morgen im Familienkalender?
+- Welche Familienaufgaben sind überfällig?
+- Was müssen wir noch einkaufen?
 - Familienübersicht / Gib mir eine Familienübersicht.
 - Familienkalender heute / Was steht heute im Familienkalender?
 - Familienkalender nächste sieben Tage / Welche Termine haben wir in den nächsten sieben Tagen?
