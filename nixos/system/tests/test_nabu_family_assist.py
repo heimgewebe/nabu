@@ -311,6 +311,14 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
             "Familiengewebe Einkauf Synthetic milk ändern Menge 2 Liter")))
         self.assertEqual(execute.await_args.args[0]["fields"], {"quantity": "2 Liter"})
         self.assertEqual(family.full_request(execute.await_args.args[0])[0], "POST")
+        for quantity in ("2 Liter und lösche Brot", "2 Liter danach lösche Brot",
+                         "2 Liter anschließend lösche Brot", "2 Liter oder 3 Liter"):
+            execute = AsyncMock(return_value={"items": [row()], "truncated": False})
+            with self.assertRaises(ValueError):
+                await family.full_voice(execute, family.native_full_query(
+                    "Familiengewebe Einkauf Synthetic milk ändern Menge " + quantity))
+            execute.assert_awaited_once()
+            self.assertEqual(execute.await_args.args[0]["action"], "search")
         execute = AsyncMock()
         with self.assertRaises(ValueError):
             await family.full_voice(execute, family.native_full_query(

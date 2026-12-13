@@ -674,7 +674,7 @@ def _voice_fields(kind, field, value):
             raise ValueError("explicit start and end required")
         return {"start_time": match[1], "end_time": match[2], "zone": "Europe/Berlin"}
     if field == "menge" and kind == "shopping":
-        return {"quantity": _text(value, 100)}
+        return {"quantity": _text(_voice_title(value), 100)}
     if field == "sichtbarkeit" and value.casefold() in ("privat", "gemeinsam"):
         return {"visibility": "private" if value.casefold() == "privat" else "shared"}
     if field == "wichtigkeit" and value.casefold() in ("ja", "nein"):
