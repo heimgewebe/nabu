@@ -452,8 +452,24 @@ def _write_readback(result, data):
     if result.get("replayed") is True:
         # Replay acknowledges the original operation, not today's item state.
         return
-    if "visibility" in data and data["visibility"] != row["visibility"]:
+    fields = data.get("fields", {})
+    expected_visibility = data.get("visibility", fields.get("visibility"))
+    if expected_visibility is not None and expected_visibility != row["visibility"]:
         raise ValueError("wrong visibility")
+    # Compare configured values, not the inherited display color or resolved
+    # default warning interval. An incomplete response is an uncertain write.
+    style_keys = {"color": "configured_color", "warning_minutes": "configured_warning_minutes",
+                  "important": "important"}
+    for key, response_key in style_keys.items():
+        if key not in fields:
+            continue
+        appearance = row.get("appearance")
+        if not isinstance(appearance, dict) or response_key not in appearance:
+            raise ValueError("missing appearance readback")
+        expected = fields[key].upper() if key == "color" else fields[key]
+        observed = appearance[response_key]
+        if type(observed) is not type(expected) or observed != expected:
+            raise ValueError("wrong appearance readback")
     if target is not None and revision != data["revision"] + 1:
         raise ValueError("wrong revision")
     if action == "remove" and row.get("removed") is not True:
@@ -777,7 +793,9 @@ async def full_voice(execute, command):
             return "Kein eindeutiger Termin. Nichts geändert."
         definition, occurrence = selected
         if action == "get":
-            return "Termin: " + _text(definition["title"]) + ", " + str(definition["start"])
+            when = (_time(occurrence["start_at"])[:16].replace("T", " ") + " Uhr"
+                    if occurrence.get("start_at") else _date(occurrence["start"]).isoformat() + " ganztägig")
+            return "Termin: " + _text(occurrence["title"]) + ", " + when
         if not definition["owned"]:
             return "Dieser Termin gehört nicht zu deinem persönlichen Änderungsbereich."
         data = {"kind": "event", "action": action, "operation_id": op,
@@ -800,11 +818,15 @@ async def full_voice(execute, command):
         query = {"kind": kind, "action": "search", "q": title}
         if action in ("claim", "release"):
             query.update(scope="shared", status="open")
+        elif action in ("completion", "reopen"):
+            query["status"] = "open" if action == "completion" else "done"
         result = await execute(query)
         rows = result["items"]
         if result.get("truncated") is not False or len(rows) != 1 or rows[0]["title"].casefold() != title.casefold():
             return "Kein eindeutiger Eintrag. Nichts geändert."
         row = rows[0]
+        if action in ("completion", "reopen") and row["done"] is not (action == "reopen"):
+            return "Kein eindeutiger Eintrag. Nichts geändert."
         if action == "get":
             return _text(row["title"]) + (", erledigt." if row["done"] else ", offen.")
         data = {"kind": kind, "action": "completion" if action == "reopen" else action,

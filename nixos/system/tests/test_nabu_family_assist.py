@@ -127,6 +127,37 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                 await self.execute(request)
             self.assertEqual(http.await_count, 1)
 
+    async def test_presentation_and_visibility_write_readback(self):
+        for fields, correct, wrong in (
+            ({"color": "#aabbcc"}, {"appearance": {"configured_color": "#AABBCC"}},
+             {"appearance": {"configured_color": "", "color": "#AABBCC"}}),
+            ({"color": ""}, {"appearance": {"configured_color": ""}},
+             {"appearance": {"color": ""}}),
+            ({"warning_minutes": 30}, {"appearance": {"configured_warning_minutes": 30}},
+             {"appearance": {"configured_warning_minutes": 60}}),
+            ({"warning_minutes": None}, {"appearance": {"configured_warning_minutes": None}},
+             {"appearance": {"warning_minutes": 1440}}),
+            ({"important": True}, {"appearance": {"important": True}},
+             {"appearance": {"important": 1}}),
+            ({"visibility": "shared"}, {"visibility": "shared"}, {"visibility": "private"}),
+        ):
+            with self.subTest(fields=fields):
+                request = mutation(kind="task", action="update", fields=fields)
+                base = {"schema_version": 1, "kind": "task", "operation_id": OP}
+                valid = base | {"item": row(revision=4) | correct}
+                with patch.object(family, "full_http", AsyncMock(return_value=valid)) as http:
+                    self.assertEqual(await self.execute(request), valid)
+                    http.assert_awaited_once()
+                for invalid_row in (row(revision=4), row(revision=4) | wrong):
+                    invalid = base | {"item": invalid_row}
+                    receipt = {"schema_version": 1, "kind": "task", "operation_id": OP,
+                               "status": "committed", "item_id": ITEM}
+                    with patch.object(family, "full_http", AsyncMock(side_effect=[invalid, receipt])) as http:
+                        self.assertEqual(await self.execute(request), receipt)
+                        self.assertEqual([x.args[2] for x in http.await_args_list], ["POST", "GET"])
+                    with patch.object(family, "full_http", AsyncMock(side_effect=[invalid, family.FamilyUnavailable()])):
+                        self.assertEqual((await self.execute(request))["status"], "unknown")
+
     async def test_visible_and_shared_readback(self):
         request = {"kind": "task", "action": "search"}
         valid = {"schema_version": 1, "kind": "task", "items": [row()], "truncated": False}
@@ -224,6 +255,55 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Nichts geändert", await family.full_voice(execute, family.native_full_query(
             "Familiengewebe Termin Werkstatt am 2026-12-13 absagen")))
         self.assertEqual(execute.await_count, 2)
+
+    async def test_get_uses_selected_occurrence_not_series_start(self):
+        day = "2026-12-13"
+        event = {"event_id": ITEM, "title": "Werkstatt", "revision": 3,
+                 "occurrence_date": day, "start": day}
+        definition = {"id": ITEM, "title": "Werkstatt", "revision": 3,
+                      "owned": True, "visibility": "private", "start": "2026-12-06"}
+        for occurrence, expected in (
+            (event, "Termin: Werkstatt, 2026-12-13 ganztägig"),
+            (event | {"start_at": "2026-12-13T10:00:00+01:00"},
+             "Termin: Werkstatt, 2026-12-13 10:00 Uhr"),
+        ):
+            with self.subTest(occurrence=occurrence):
+                execute = AsyncMock(side_effect=[{"events": {"items": [occurrence], "truncated": False}},
+                                                 {"event": definition}])
+                speech = await family.full_voice(execute, family.native_full_query(
+                    "Familiengewebe Termin Werkstatt am 2026-12-13 anzeigen"))
+                self.assertEqual(speech, expected)
+                self.assertEqual(execute.await_count, 2)
+
+    async def test_recurring_task_completion_and_reopen_use_status(self):
+        finished = row(title="Werkstatt prüfen", done=True, revision=4)
+        successor = row(id=OP, title="Werkstatt prüfen", done=False, revision=1)
+        for verb, status, target, done in (
+            ("öffnen", "done", finished, False),
+            ("erledigen", "open", successor, True),
+        ):
+            with self.subTest(verb=verb):
+                async def execute_data(data):
+                    if data["action"] == "search":
+                        rows = [finished, successor]
+                        if data.get("status") in ("open", "done"):
+                            rows = [r for r in rows if r["done"] == (data["status"] == "done")]
+                        return {"items": rows, "truncated": False}
+                    return {"operation_id": OP}
+
+                execute = AsyncMock(side_effect=execute_data)
+                command = family.native_full_query("Familiengewebe Aufgabe Werkstatt prüfen " + verb)
+                self.assertEqual(await family.full_voice(execute, command),
+                                 "Familiengewebe hat die Änderung bestätigt.")
+                self.assertEqual(execute.await_args_list[0].args[0]["status"], status)
+                request = execute.await_args.args[0]
+                self.assertEqual((request["item_id"], request["revision"], request["done"]),
+                                 (target["id"], target["revision"], done))
+                self.assertEqual(execute.await_count, 2)
+                for rows in ([target, target], [target | {"done": done}]):
+                    ambiguous = AsyncMock(return_value={"items": rows, "truncated": False})
+                    self.assertIn("Nichts geändert", await family.full_voice(ambiguous, command))
+                    ambiguous.assert_awaited_once()
 
     async def test_list_edit_and_no_multi_command(self):
         execute = AsyncMock(side_effect=[{"items": [row()], "truncated": False}, {"operation_id": OP}])
