@@ -18,7 +18,8 @@ import re
 from zoneinfo import ZoneInfo
 
 from .conversation_memory import ConversationMemory, MAX_TEXT, MAX_MEMORY_TOPIC
-from .family_read import FAMILY_READ, FAMILY_ENGINE, native_family_query, speech as family_speech
+from .family_read import (FAMILY_READ, FAMILY_ENGINE, FAMILY_ASSIST, FAMILY_FULL_ENGINE,
+                          native_family_query, native_full_query, full_voice, speech as family_speech)
 
 _LOGGER = logging.getLogger(__name__)
 SUPPORTED_HA_VERSION = "2026.11.2"
@@ -209,7 +210,7 @@ class AssistCapture:
                 return None
             conversation_id, text = data.get("conversation_id"), data.get("intent_input")
             if (not _identity(conversation_id) or not _text(text)
-                    or data.get("engine") in (FAMILY_ENGINE, PRIVATE_FORGET_ENGINE)
+                    or data.get("engine") in (FAMILY_ENGINE, FAMILY_FULL_ENGINE, PRIVATE_FORGET_ENGINE)
                     or (self.policy.native_briefings and _native_briefing_days(text) is not None)):
                 self.pending.pop(run_id, None)
                 return None
@@ -508,42 +509,59 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         host = self.host
         family = getattr(hass, "data", {}).get(FAMILY_READ)
         family_query = native_family_query(intent_input) if family is not None else None
+        full = getattr(hass, "data", {}).get(FAMILY_ASSIST)
+        # Explicit family commands fail closed. Ordinary language is claimed
+        # only for an account and local pipeline configured for full assistance.
+        natural_full = (full is not None and full[0].permits_full(host.context.user_id, host.pipeline.id)
+                        and host.pipeline.conversation_engine == LOCAL_MEMORY_AGENT
+                        and getattr(host.pipeline, "stt_engine", None) in (None, LOCAL_MEMORY_STT))
+        full_query = (native_full_query(intent_input, allow_natural=natural_full)
+                      if family is not None else None)
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
         forget_topic = (_native_forget_topic(intent_input)
                         if policy is not None and policy.semantic_memory and forget_named is not None
                         else None)
-        if host.hass is not hass or (days is None and family_query is None and forget_topic is None):
+        if host.hass is not hass or (days is None and family_query is None and full_query is None and forget_topic is None):
             return await original(self, intent_input, conversation_id,
                                   conversation_extra_system_prompt)
 
         # A recognized private command never falls through to the model,
         # including a denied or unsuccessful deletion.
         speech = ("Familiengewebe ist in dieser Assist-Sitzung nicht verfügbar."
-                  if family_query is not None else
+                  if family_query is not None or full_query is not None else
                   "Das persönliche Gedächtnis ist in dieser Assist-Sitzung nicht verfügbar."
                   if forget_topic is not None else
                   "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
-        active_policy = family[0] if family_query is not None else policy
-        tts_engines = active_policy.tts_engines if family_query is not None else policy.briefing_tts_engines
+        family_route = family_query is not None or full_query is not None
+        active_policy = family[0] if family_route else policy
+        tts_engines = active_policy.tts_engines if family_route else policy.briefing_tts_engines
         owner = host.context.user_id
+        permitted = (full is not None and full[0].permits_full(owner, host.pipeline.id)
+                     and host.pipeline.conversation_engine == LOCAL_MEMORY_AGENT
+                     and getattr(host.pipeline, "stt_engine", None) in (None, LOCAL_MEMORY_STT)
+                     if full_query is not None else active_policy.permits(owner, host.pipeline.id))
         text_only = host.end_stage == "intent"
         local_tts = (host.end_stage == "tts"
                      and host.pipeline.tts_engine in tts_engines)
-        if (active_policy.permits(owner, host.pipeline.id) and host.satellite_id is None
+        if (permitted and host.satellite_id is None
                 and (text_only or local_tts) and current_chat_log.get() is None):
             try:
                 # The outer websocket session may not yet be user-bound.
                 # Preserve HA's normal ownership check before retrieving anything.
                 with async_get_chat_session(hass, conversation_id, context=host.context) as session:
                     if session.user_id == owner and session.conversation_id == conversation_id:
-                        if family_query is not None or forget_topic is not None:
+                        if family_route or forget_topic is not None:
                             # Deny registered shared satellites even without satellite_id.
                             if host.device_id is not None:
                                 from homeassistant.helpers import entity_registry as er
                                 if any(e.entity_id.startswith("assist_satellite.")
                                        for e in er.async_entries_for_device(er.async_get(hass), host.device_id)):
                                     raise ValueError("shared satellite")
-                        if family_query is not None:
+                        if full_query is not None:
+                            async def execute(data):
+                                return await full[1](owner, data)
+                            speech = await full_voice(execute, full_query)
+                        elif family_query is not None:
                             speech = family_speech(await family[1](owner, *family_query))
                         elif forget_topic is not None:
                             # Only the approved ordinary local assistant can
@@ -568,7 +586,8 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         # No chat-log delta or continued-conversation agent is emitted. The
         # normal processor sends the returned speech to TTS, if requested.
         host.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
-            "engine": (FAMILY_ENGINE if family_query is not None else
+            "engine": (FAMILY_FULL_ENGINE if full_query is not None else
+                       FAMILY_ENGINE if family_query is not None else
                        PRIVATE_FORGET_ENGINE if forget_topic is not None else "nabu_private_recall"),
             "language": host.pipeline.conversation_language,
             "intent_input": intent_input, "conversation_id": conversation_id,
