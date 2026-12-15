@@ -126,7 +126,7 @@ def register_native_clock_continuation(hass: HomeAssistant) -> bool:
         from homeassistant.exceptions import Unauthorized
         from homeassistant.helpers.chat_session import async_get_chat_session
 
-        if ha_version != "2026.11.2":
+        if ha_version not in ("2026.11.2", "2026.12.2"):
             return False
         processor = default_pipeline._DefaultPipelineProcessor
         original = processor.recognize_intent
@@ -174,7 +174,12 @@ def register_native_clock_continuation(hass: HomeAssistant) -> bool:
         # Match once with HA's strict recognizer. Never enable the general
         # fallback or run sentence triggers on a continued turn.
         try:
-            matched = await agent.async_recognize_intent(user_input, strict_intents_only=True)
+            if ha_version == "2026.12.2":
+                matches = await agent.async_recognize_intents(user_input, strict_intents_only=True)
+                # Only the highest-priority match may pass the clock allowlist.
+                matched = matches[0] if matches else None
+            else:
+                matched = await agent.async_recognize_intent(user_input, strict_intents_only=True)
         except Exception:
             _LOGGER.warning("NABU: native clock continuation matching unavailable")
             return await original(self, intent_input, conversation_id,
@@ -317,7 +322,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         from homeassistant.exceptions import Unauthorized
         from homeassistant.helpers.chat_session import async_get_chat_session
 
-        if ha_version != "2026.11.2":
+        if ha_version not in ("2026.11.2", "2026.12.2"):
             return False
         processor = default_pipeline._DefaultPipelineProcessor
         original_recognize = processor.recognize_intent
@@ -331,6 +336,11 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         # The clock wrapper is already installed. Inspect its actual upstream
         # function, without evaluating Python 3.14 lazy type annotations.
         recognize = inspect.unwrap(original_recognize)
+        # Since 2026.12 HA can own endpoint detection in the running pipeline.
+        stream_parameters = ("self", "audio_stream", "stt_vad")
+        if ha_version == "2026.12.2":
+            stream_parameters += ("run", "command_timeout_ms")
+        stream_parameters += ("sample_rate", "sample_width")
         if (recognize.__module__ != default_pipeline.__name__
                 or not inspect.iscoroutinefunction(recognize)
                 or recognize.__code__.co_varnames[:4] != (
@@ -338,8 +348,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
                     "conversation_extra_system_prompt")
                 or original_stream.__module__ != default_pipeline.__name__
                 or not inspect.isasyncgenfunction(original_stream)
-                or original_stream.__code__.co_varnames[:5] != (
-                    "self", "audio_stream", "stt_vad", "sample_rate", "sample_width")
+                or tuple(inspect.signature(original_stream, eval_str=False).parameters) != stream_parameters
                 or not inspect.iscoroutinefunction(original_converse)
                 or original_converse.__code__.co_varnames[:9] != (
                     "hass", "text", "conversation_id", "context", "language",
@@ -381,7 +390,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         return mode
 
     @wraps(original_stream)
-    async def stream(self, audio_stream, stt_vad, sample_rate=16000, sample_width=2):
+    async def stream(self, audio_stream, stt_vad, *args, **kwargs):
         scoped = binding(self) is not None
         self._nabu_endpoint_limited = False
         mode = active_mode(self) if scoped else None
@@ -407,7 +416,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         else:
             source = audio_stream
         try:
-            async for chunk in original_stream(self, source, stt_vad, sample_rate, sample_width):
+            async for chunk in original_stream(self, source, stt_vad, *args, **kwargs):
                 yield chunk
         finally:
             if scoped and stt_vad is not None:
