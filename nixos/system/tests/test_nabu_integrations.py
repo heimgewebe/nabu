@@ -644,7 +644,35 @@ class DummySession:
         return next(self.responses)
 
 
-class GrabowskiStreamTests(IsolatedAsyncioTestCase):
+class SignedIngressCase(IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.key = Path(root) / "nabu"
+        self.key.write_bytes(b"x" * 43 + b"\n")
+        self.key.chmod(0o600)
+        self.enterContext(mock.patch.object(grabowski, "MCP_KEY", self.key))
+
+
+class GrabowskiStreamTests(SignedIngressCase):
+    async def test_only_local_signed_ingress_without_redirect_or_fallback(self):
+        session = DummySession([DummyResponse(307)])
+        with self.assertRaises(grabowski.GrabowskiUnavailable):
+            await grabowski.mcp_call(session, "grabowski_status", {})
+        [(url, options)] = session.calls
+        self.assertEqual(url, "http://127.0.0.1:18184/mcp")
+        self.assertEqual(options["headers"]["X-Grabowski-Ingress-Auth"], "x" * 43)
+        self.assertIs(options["allow_redirects"], False)
+        with self.assertRaises(grabowski.GrabowskiUnavailable):
+            await grabowski.mcp_call(session, "grabowski_status", {}, endpoint=url + "/")
+        self.key.chmod(0o644)
+        with self.assertRaises(grabowski.GrabowskiUnavailable):
+            await grabowski.mcp_call(session, "grabowski_status", {})
+        self.key.unlink()
+        with self.assertRaises(grabowski.GrabowskiUnavailable):
+            await grabowski.mcp_call(session, "grabowski_status", {})
+        self.assertEqual(len(session.calls), 1)
+
     async def test_split_sse_response_is_read_to_completion(self):
         payload = {"jsonrpc": "2.0", "id": 1,
                    "result": {"structuredContent": {"healthy": True}}}
@@ -658,7 +686,7 @@ class GrabowskiStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(result, {"healthy": True})
 
 
-class GrabowskiReadChallengeTests(IsolatedAsyncioTestCase):
+class GrabowskiReadChallengeTests(SignedIngressCase):
     async def test_read_only_tool_completes_grabowski_challenge_without_retry(self):
         original_args = {
             "view": "minimal", "limit": 5,
@@ -765,7 +793,7 @@ class GrabowskiReadChallengeTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(session.calls), 1)
 
 
-class BrowserVoiceTransportChallengeTests(IsolatedAsyncioTestCase):
+class BrowserVoiceTransportChallengeTests(SignedIngressCase):
     async def test_exact_voice_browser_start_completes_challenge_once(self):
         challenge = "b" * 64
         first = {"jsonrpc": "2.0", "id": 1, "result": {
@@ -816,7 +844,7 @@ class BrowserVoiceTransportChallengeTests(IsolatedAsyncioTestCase):
             self.assertEqual(len(session.calls), 1)
 
 
-class ChatGPTTextTransportChallengeTests(IsolatedAsyncioTestCase):
+class ChatGPTTextTransportChallengeTests(SignedIngressCase):
     async def test_only_canonical_text_draft_qualifies_for_mutating_roundtrip(self):
         challenge = "c" * 64
         err = {"jsonrpc": "2.0", "id": 1, "result": {
@@ -876,7 +904,7 @@ class ChatGPTTextTransportChallengeTests(IsolatedAsyncioTestCase):
         self.assertEqual(session.calls[1][1]["timeout"].total, 60)
 
 
-class GrabowskiDispatchTests(IsolatedAsyncioTestCase):
+class GrabowskiDispatchTests(SignedIngressCase):
     def test_only_bounded_self_status_is_executable(self):
         legitimate = (
             "Prüfe jetzt nur seinen Gesundheitsstatus und wie viele MCP-Werkzeuge registriert sind.",
