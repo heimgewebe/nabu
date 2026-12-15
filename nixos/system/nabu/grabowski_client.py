@@ -9,6 +9,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
+import stat
 from pathlib import Path
 import re
 import secrets
@@ -17,7 +19,8 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import aiohttp
 
-MCP_ENDPOINT = "http://127.0.0.1:18181/mcp"
+MCP_ENDPOINT = "http://127.0.0.1:18184/mcp"
+MCP_KEY = Path("/config/.nabu-grabowski.capability")
 MAX_RESPONSE_BYTES = 256_000
 MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
@@ -27,6 +30,23 @@ MCP_HEADERS = {
 
 class GrabowskiUnavailable(RuntimeError):
     """A request was not confirmed by Grabowski; do not claim success."""
+
+
+def _mcp_headers() -> dict[str, str]:
+    """Only Nabu's dedicated capability may reach the local signing ingress."""
+    try:
+        fd = os.open(MCP_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or meta.st_mode & 0o077 or meta.st_nlink != 1):
+                raise GrabowskiUnavailable("Nabu-Identität nicht privat")
+            key = stream.read(130).removesuffix(b"\n")
+    except OSError:
+        raise GrabowskiUnavailable("Nabu-Identität nicht verfügbar") from None
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{43,128}", key):
+        raise GrabowskiUnavailable("Nabu-Identität ungültig")
+    return {**MCP_HEADERS, "X-Grabowski-Ingress-Auth": key.decode("ascii")}
 
 
 # A normal browser session owns ChatGPT authentication and plugin permissions.
@@ -400,15 +420,19 @@ def parse_mcp_response(raw: str, request_id: int = 1) -> dict:
 async def mcp_call(session: aiohttp.ClientSession, name: str, args: dict,
                    *, endpoint: str = MCP_ENDPOINT, timeout_seconds: int = 20) -> dict:
     """Invoke a fixed call; success requires a matching server result."""
+    if endpoint != MCP_ENDPOINT:
+        raise GrabowskiUnavailable("Ungültiges Grabowski-Ziel")
     payload = {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": args},
     }
     try:
         async with session.post(
-            endpoint, headers=MCP_HEADERS, json=payload,
+            endpoint, headers=_mcp_headers(), json=payload, allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=timeout_seconds, connect=4),
         ) as response:
+            if 300 <= response.status < 400:
+                raise GrabowskiUnavailable("Grabowski-Weiterleitung verweigert")
             response.raise_for_status()
             chunks = []
             total = 0
