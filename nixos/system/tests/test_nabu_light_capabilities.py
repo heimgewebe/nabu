@@ -194,7 +194,7 @@ class LightCapabilitiesTests(IsolatedAsyncioTestCase):
         with mock.patch.dict(sys.modules, modules):
             self.assertFalse(self.module.register_native_clock_continuation(self.hass))
             self.assertIs(Processor.recognize_intent, original)
-            modules["homeassistant.const"].__version__ = "2026.11.2"
+            modules["homeassistant.const"].__version__ = "2026.12.2"
             self.assertTrue(self.module.register_native_clock_continuation(self.hass))
             installed = Processor.recognize_intent
             self.assertIsNot(installed, original)

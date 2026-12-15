@@ -21,7 +21,8 @@ from .conversation_memory import ConversationMemory, MAX_TEXT, MAX_MEMORY_TOPIC
 from .family_read import FAMILY_READ, FAMILY_ENGINE, native_family_query, speech as family_speech
 
 _LOGGER = logging.getLogger(__name__)
-SUPPORTED_HA_VERSION = "2026.11.2"
+SUPPORTED_HA_VERSION = "2026.12.2"
+SUPPORTED_HA_VERSIONS = ("2026.11.2", SUPPORTED_HA_VERSION)
 MEMORY_TOOL_POLICY = "nabu_web.personal_memory_policy"
 LOCAL_MEMORY_AGENT = "conversation.nabu_ki_lokal"
 LOCAL_MEMORY_STT = "stt.faster_whisper"
@@ -262,13 +263,13 @@ class AssistCapture:
 
 
 def install_capture(hass, store, policy):
-    """Version-bound bridge for HA 2026.11.2, opt-in and fail closed.
+    """Version-bound bridge for tested HA releases, opt-in and fail closed.
 
     The upstream callback is always invoked first, unmodified. Persistence is
     offloaded to HA's executor; failures do not break Assist or log private text.
     """
     from homeassistant.const import __version__
-    if __version__ != SUPPORTED_HA_VERSION:
+    if __version__ not in SUPPORTED_HA_VERSIONS:
         return False
     try:
         from homeassistant.core import callback
@@ -483,7 +484,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
     HA administrators and its own pipeline debug/TTS storage remain trusted.
     """
     from homeassistant.const import __version__
-    if __version__ != SUPPORTED_HA_VERSION:
+    if __version__ not in SUPPORTED_HA_VERSIONS:
         return False
     try:
         from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
