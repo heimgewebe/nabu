@@ -122,6 +122,9 @@ class Contract(unittest.TestCase):
             data={"intent_output": {"conversation_id": "chat", "response": {
                 "response_type": "query_answer", "speech": {"plain": {"speech": "synthetic family"}}}}}))
         self.assertEqual(capture.pending, {})
+        self.assertIsNone(capture.observe(**args, event_type="intent-start",
+            data={"engine": family.FAMILY_FULL_ENGINE, "conversation_id": "chat", "intent_input": "Familiengewebe Aufgaben"}))
+        self.assertEqual(capture.pending, {})
 
 
 class RealTLS(unittest.IsolatedAsyncioTestCase):
@@ -141,7 +144,7 @@ class RealTLS(unittest.IsolatedAsyncioTestCase):
             async def handle(request):
                 calls.append((request.path, dict(request.query), request.method,
                               request.headers.get("Authorization"), request.headers.get("Cookie")))
-                if request.path != "/api/v1/widget/snapshot/":
+                if request.path not in ("/api/v1/widget/snapshot/", "/api/v1/calendar-assistant/"):
                     self.fail("unexpected redirect or path")
                 if mode == "redirect":
                     raise web.HTTPFound("/unexpected")
@@ -149,16 +152,28 @@ class RealTLS(unittest.IsolatedAsyncioTestCase):
                     raise web.HTTPUnauthorized()
                 if mode == "oversize":
                     return web.Response(body=b"x" * (family.MAX_BYTES + 1), content_type="application/json")
+                if request.path == "/api/v1/calendar-assistant/":
+                    self.assertEqual(request.headers["X-Familiengewebe-Appearance"], "1")
+                    self.assertEqual(request.method, "POST")
+                    payload = await request.json()
+                    self.assertEqual(payload["action"], "create")
+                    return web.json_response({"schema_version": 1, "kind": "shopping",
+                        "operation_id": payload["operation_id"], "item": {
+                            "id": "00000000-0000-4000-8000-000000000001",
+                            "revision": 1, "title": payload["fields"]["title"],
+                            "visibility": "private", "owned": True, "done": False}})
                 return web.json_response(snapshot())
 
             app = web.Application()
-            app.router.add_get("/{path:.*}", handle)
+            app.router.add_route("*", "/{path:.*}", handle)
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_ssl)
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
-            policy = family.FamilyPolicy.from_config(configuration(f"https://localhost:{port}"))
+            cfg = configuration(f"https://localhost:{port}")
+            cfg["full_members"] = {"alice": {"login": "device-" + "c"*32, "password": "c"*43}}
+            policy = family.FamilyPolicy.from_config(cfg)
             real_session = aiohttp.ClientSession
 
             def trusted_test_session(**kwargs):
@@ -184,6 +199,20 @@ class RealTLS(unittest.IsolatedAsyncioTestCase):
                             await family.fetch_snapshot(policy, policy.members["bob"], DAY, 7, "all")
                         self.assertEqual(len(calls), count + 1)
                         self.assertEqual(calls[-1][3], aiohttp.BasicAuth("device-" + "b"*32, "b"*43).encode())
+                    mode = "ok"
+                    payload = {"kind": "shopping", "action": "create",
+                               "operation_id": "00000000-0000-4000-8000-000000000002",
+                               "fields": {"title": "Synthetic TLS write"}, "visibility": "private"}
+                    result = await family.full_operation(policy, policy.full_members["alice"], payload)
+                    self.assertEqual(result["item"]["title"], "Synthetic TLS write")
+                    self.assertEqual(calls[-1][:3], ("/api/v1/calendar-assistant/", {}, "POST"))
+                    self.assertEqual(calls[-1][3], aiohttp.BasicAuth("device-" + "c"*32, "c"*43).encode())
+                    self.assertIsNone(calls[-1][4])
+                    for mode in ("redirect", "revoked", "oversize"):
+                        count = len(calls)
+                        with self.assertRaises(family.FamilyUnavailable):
+                            await family.full_http(policy, policy.full_members["alice"], "POST", payload)
+                        self.assertEqual(len(calls), count + 1)
             finally:
                 await runner.cleanup()
 

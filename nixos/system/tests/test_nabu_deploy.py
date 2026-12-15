@@ -168,8 +168,12 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(set(descriptions), {
             "conversation_history", "conversation_briefing", "set_conversation_speaker",
             "delete_conversation_turn", "personal_memory_put", "personal_memory_search",
-            "personal_memory_delete", "family_read",
+            "personal_memory_delete", "family_read", "family_assist",
         })
+        self.assertEqual(set(descriptions["family_assist"]["fields"]),
+                         {"kind", "action", "scope", "from", "days", "q", "status",
+                          "responsibility", "item_id", "event_id", "revision", "operation_id",
+                          "visibility", "occurrence_date", "done", "fields"})
         self.assertEqual(set(descriptions["conversation_history"]["fields"]),
                          {"start", "end", "text", "limit", "speaker_ref", "speaker_source"})
         self.assertTrue(descriptions["personal_memory_put"]["fields"]["expected_version"]["required"])
