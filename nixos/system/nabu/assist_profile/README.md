@@ -42,12 +42,12 @@ das Profil nicht automatisch.
   bisherige Behandlung. Bei inkompatiblem HA-Vertrag bleibt der ursprüngliche
   Pfad erhalten. Die produktive Abnahme erfordert echte Assist-Läufe mit
   processed_locally=true und ohne Modellaufruf, nicht bloß Filterrückgaben.
-- Begrenzter Sprachgesprächsmodus unter HA 2026.11.2: nach Wakeword
-  „Gesprächsmodus starten“ (oder „Lass uns reden“) sagen. Nur die bestehende
-  lokale deutsche NABU-Satellitenpipeline mit lokalem STT/TTS wird erweitert.
-  Die normale initiale Wartezeit von 15 s bleibt bestehen. Erst nach
-  erkannter Sprache wird die laufende Aufnahme auf maximal 60 s ab Start
-  erweitert; natürliche Pausen bis zum nativen 1,25-s-VAD-Wert sind erlaubt.
+- Für den lokalen deutschen NABU-Satelliten unter HA 2026.11.2 und 2026.12.2
+  wartet der VoiceCommandSegmenter wie bisher höchstens 15 Sekunden auf Sprache.
+  Sobald Sprache beginnt, darf schon der erste Beitrag bis zu 60 Sekunden ab
+  Start dauern. Die normale Pause zum Abschließen kurzer Befehle bleibt erhalten.
+  Bei einer Rückfrage kann man direkt antworten. „Gesprächsmodus starten“
+  erlaubt zusätzlich längere Pausen (1,25 s) und mehrere offene Folgerunden.
   Der Modus lässt höchstens acht weitere Beiträge innerhalb eines
   fünfminütigen Aktivierungsfensters derselben HA-Sitzung zu. Bereits
   begonnene Aufnahmen enden an ihrer eigenen 60-s-Grenze. „Gespräch beenden“
@@ -199,3 +199,9 @@ der Summary, statt bei einem einzelnen Modellfehler abzubrechen.
 Manifest und Summary binden Profil, Prompt und Optionen; alte Ergebnisse mit
 8192 Kontext, Thinking aus und 190 Ausgabetokens bleiben historische
 Vergleichsmessungen und sind nicht direkt mit dem neuen Profil vergleichbar.
+
+- „Mach im Wohnzimmer das Farbwechselbad an. Helligkeit 80 Prozent.“
+  nutzt das vorhandene Startskript und die vier dimmbaren Lampen ohne Laser.
+  NABU bestätigt erst nach Zustandsprüfung. Bei fehlendem Prozentwert ist eine
+  direkte Antwort in derselben Sitzung bis 30 Sekunden möglich. Bei unklarem
+  Ziel bitte den ganzen Befehl wiederholen. Keine neue Aufnahmeablage.

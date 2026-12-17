@@ -251,7 +251,7 @@ DIALOGUE_AGENT = "conversation.nabu_ki_lokal"
 DIALOGUE_POLICY = (
     "NABU-Sprachdialog: Beantworte zuerst die letzte Frage oder Korrektur. "
     "Antworte bei einfachen Fragen in ein bis drei kurzen Sätzen; keine lange "
-    "Analyse, Wiederholung, ungefragte emotionale Deutung oder Ablenkung. "
+    "Analyse oder Wiederholung. Bei Kritik prüfe die vorige Antwort am konkreten Beispiel. "
     "Nutze frühere persönliche Informationen nur, wenn sie für die aktuelle "
     "Frage relevant und tatsächlich belegt sind. Übernimm Themenwechsel und "
     "Korrekturen sofort. Erfinde keine gehörten Wörter, Produktnamen, Inhalte "
@@ -297,6 +297,76 @@ def dialogue_invites_reply(speech):
         r"|sprich (?:bitte )?weiter\b|sag mir (?:bitte )?mehr\b)",
         final,
     ))
+
+
+_PRESET_LIGHTS = (
+    "light.wohnzimmer_sonne", "light.wohnzimmer_kunterbunt",
+    "light.wohnzimmer_sonnenschirm", "light.wohnzimmer_projektor_background",
+)
+
+
+def _brightness_request(text, pending=None):
+    """Only unambiguous full utterances. Never guess a missing number."""
+    import re
+    words = " ".join(text.lower().split()).rstrip(".!?")
+    percent = r"([0-9]{1,3}) *(?:%|prozent)"
+    start = (r"(?:mach|schalt)e? (?:im wohnzimmer )?(?:das )?farbwechsel ?bad "
+             r"(?:im wohnzimmer )?(?:an|ein)[.,]? (?:mit )?helligkeit(?: auf)?")
+    adjust = (r"(?:stell|setz)e? (?:die )?helligkeit (?:aller |der )?"
+              r"(?:lampen|lichter) im wohnzimmer auf")
+    for action, prefix in (("preset", start), ("adjust", adjust)):
+        match = re.fullmatch(prefix + r"(?: " + percent + r")?", words)
+        if match:
+            return action, int(match[1]) if match[1] else None
+    if pending and (match := re.fullmatch(percent, words)):
+        return pending, int(match[1])
+    if re.fullmatch(r"(?:um |ähm,? )?stelle? (?:die )?helligkeit (?:aller |der )?"
+                    r"(?:lappen|lampen|lichter) (?:beim|im) wohnzimmer auf", words):
+        return "unclear", None
+    return None
+
+
+async def _apply_brightness(hass, context, action, pct):
+    """Use the installed preset, preserving HA authorization and laser exclusion."""
+    from homeassistant.exceptions import HomeAssistantError
+    import asyncio
+
+    preset = action == "preset"
+    automation = "automation.wohnzimmer_farbwechselbad"
+    laser = "light.wohnzimmer_projektor_laser"
+    targets = _PRESET_LIGHTS
+    if not preset and not hass.states.is_state(automation, "on"):
+        return "Das Farbwechselbad ist aus. Bitte nenne die einzelnen Lampen.", False
+    if preset and not hass.services.has_service("script", "farbwechselbad_starten"):
+        return "Das Farbwechselbad ist derzeit nicht verfügbar.", False
+    for entity in targets:
+        state = hass.states.get(entity)
+        if (not state or state.state in ("unknown", "unavailable")
+                or not set(state.attributes.get("supported_color_modes") or ()) &
+                (_COLOR_OR_TEMP_MODES | {"brightness", "white"})):
+            return "Ich kann die Helligkeit nicht für alle Lampen einstellen.", False
+    try:
+        if preset:
+            await hass.services.async_call("script", "farbwechselbad_starten", {},
+                                           blocking=True, context=context)
+        await hass.services.async_call("light", "turn_on", {
+            "entity_id": list(targets), "brightness_pct": pct,
+        }, blocking=True, context=context)
+    except HomeAssistantError:
+        return "Beim Einstellen ist ein Fehler aufgetreten. Bitte prüfe die Lampen.", False
+    for attempt in range(16):
+        if attempt:
+            await asyncio.sleep(0.1)
+        if not (hass.states.is_state(laser, "off")
+                and hass.states.is_state(automation, "on")
+                and hass.states.get(automation).attributes.get("current", 0)):
+            continue
+        if all((s := hass.states.get(entity)) and s.state == "on"
+               and isinstance(value := s.attributes.get("brightness"), (float, int))
+               and abs(value - round(255 * pct / 100)) <= 2 for entity in targets):
+            name = "Farbwechselbad" if preset else "Die vier Lampen des Farbwechselbads"
+            return f"{name} auf {pct} Prozent.", True
+    return "Ich konnte den gewünschten Zustand nicht vollständig bestätigen.", False
 
 
 def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
@@ -394,13 +464,14 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         scoped = binding(self) is not None
         self._nabu_endpoint_limited = False
         mode = active_mode(self) if scoped else None
-        extend = (mode is not None and type(stt_vad) is VoiceCommandSegmenter
+        extend = (scoped and type(stt_vad) is VoiceCommandSegmenter
                   and stt_vad.timeout_seconds == DIALOGUE_IDLE_SECONDS)
         extended = False
         if extend:
             # Preserve the initial no-speech deadline and all native VAD
-            # thresholds. A natural pause is allowed only in this mode.
-            stt_vad.silence_seconds = max(stt_vad.silence_seconds, DIALOGUE_SILENCE_SECONDS)
+            # thresholds. Only explicit dialogue extends the pause length.
+            if mode is not None:
+                stt_vad.silence_seconds = max(stt_vad.silence_seconds, DIALOGUE_SILENCE_SECONDS)
 
             async def bounded_audio():
                 nonlocal extended
@@ -454,6 +525,8 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         speech = result.response.speech.get("plain", {}).get("speech", "")
         success = (result.response.response_type is not intent.IntentResponseType.ERROR
                    and isinstance(speech, str) and bool(speech.strip()))
+        _LOGGER.info("NABU dialogue success=%s reply_chars=%d", success,
+                     len(speech) if isinstance(speech, str) else 0)
         mode = scope["mode"]
         if (success and mode is not None and mode["remaining"] > 0
                 and time.monotonic() < mode["expires"]):
@@ -467,7 +540,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
             result.continue_conversation = True
         return result
 
-    async def respond(self, intent_input, conversation_id, speech, command, mode, keep):
+    async def respond(self, intent_input, conversation_id, speech, command, mode, keep, *, brightness=None):
         host = self.host
         user_input = conversation.ConversationInput(
             text=intent_input, context=host.context, conversation_id=conversation_id,
@@ -484,6 +557,11 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
                 async_get_chat_session(hass, conversation_id, context=host.context) as session,
                 conversation.async_get_chat_log(hass, session, user_input) as chat_log,
             ):
+                if brightness is not None:
+                    started = time.monotonic()
+                    speech, confirmed = await _apply_brightness(hass, host.context, *brightness)
+                    _LOGGER.info("NABU brightness confirmed=%s latency_ms=%d", confirmed,
+                                 (time.monotonic() - started) * 1000)
                 if command == "start":
                     self._conversation_data._nabu_dialogue = {
                         "binding": binding(self),
@@ -520,6 +598,14 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
             return await original_recognize(
                 self, intent_input, conversation_id, conversation_extra_system_prompt)
         mode = active_mode(self)
+        data = self._conversation_data
+        pending = getattr(data, "_nabu_brightness", None)
+        data._nabu_brightness = None
+        pending_action = None
+        if (pending and self._intent_agent_only and pending[0] == binding(self)
+                and time.monotonic() < pending[1]):
+            pending_action = pending[2]
+            self._intent_agent_only = False
         # Never route a VAD-truncated command into the device or model path.
         # Do not put an incomplete or potentially private command in the
         # model context; retain only a content-free endpoint marker.
@@ -531,7 +617,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
                 ("Ich habe die Aufnahmegrenze erreicht und den Beitrag nicht vollständig gehört. "
                  "Bitte wiederhole ihn in kürzeren Abschnitten." if keep else
                  "Ich habe die Aufnahmegrenze erreicht und nicht alles gehört. "
-                 "Wecke mich erneut und sage Gesprächsmodus starten."),
+                 "Bitte wiederhole den Auftrag kürzer."),
                 None, mode, keep)
         command = dialogue_command(intent_input)
         if command == "start":
@@ -541,6 +627,33 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         if command == "stop":
             return await respond(self, intent_input, conversation_id,
                 "Gespräch beendet.", command, mode, False)
+
+        request = _brightness_request(intent_input, pending_action)
+        # Leave ordinary room commands outside the running preset to HA.
+        if (request and request[0] == "adjust" and request[1] is not None
+                and not pending_action
+                and not hass.states.is_state("automation.wohnzimmer_farbwechselbad", "on")):
+            request = None
+        if request and (not self._intent_agent_only or pending_action
+                        or (mode and mode["native_fallback_next"])):
+            action, pct = request
+            if action == "unclear":
+                speech = "Welche Lampen und wie viel Prozent? Bitte wiederhole den ganzen Befehl."
+                keep = True
+            elif pct is None or not 1 <= pct <= 100:
+                speech = ("Auf wie viel Prozent soll ich das Farbwechselbad stellen?"
+                          if action == "preset" else
+                          "Auf wie viel Prozent sollen die vier Lampen des Farbwechselbads?")
+                keep = True
+            else:
+                speech = None
+                keep = False
+            result = await respond(self, intent_input, conversation_id, speech, None, mode, keep,
+                                   brightness=None if keep else (action, pct))
+            if keep:
+                data._nabu_brightness = (binding(self), time.monotonic() + 30,
+                                         action if action != "unclear" else None)
+            return result
 
         previous_agent_only = self._intent_agent_only
         if mode is not None:
