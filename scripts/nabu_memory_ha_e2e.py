@@ -689,6 +689,49 @@ async def main():
                 def native_speech(result):
                     return result['intent_output']['response']['speech']['plain']['speech']
 
+                # Active HA pipeline and service registry, isolated fixture lights.
+                changes = []
+                def set_lights(value):
+                    for light in nabu._PRESET_LIGHTS:
+                        hass.states.async_set(light, 'on', {
+                            'supported_color_modes': ['xy'], 'brightness': value})
+                set_lights(50)
+                async def start_preset(call):
+                    changes.append('start')
+                    hass.states.async_set('automation.wohnzimmer_farbwechselbad', 'on', {'current': 1})
+                    hass.states.async_set('light.wohnzimmer_projektor_laser', 'off')
+                async def change_brightness(call):
+                    assert tuple(call.data['entity_id']) == nabu._PRESET_LIGHTS
+                    changes.append(call.data['brightness_pct'])
+                    set_lights(round(changes[-1] * 255 / 100))
+                hass.services.async_register('script', 'farbwechselbad_starten', start_preset)
+                hass.services.async_register('light', 'turn_on', change_brightness)
+                before = len(calls)
+                result, cid, _, proc = await dialogue_run(
+                    'Mach im Wohnzimmer das Farbwechselbad an. Helligkeit 80%.')
+                assert changes == ['start', 80] and '80 Prozent' in native_speech(result)
+                assert result['processed_locally'] and not continuation(result)
+                result, cid, _, proc = await dialogue_run(
+                    'Um stell die Helligkeit aller Lappen beim Wohnzimmer auf')
+                assert continuation(result) and 'Welche Lampen' in native_speech(result)
+                result, cid, _, proc = await dialogue_run(
+                    'Stell die Helligkeit aller Lampen im Wohnzimmer auf', cid)
+                assert continuation(result) and changes == ['start', 80]
+                result, same, _, proc = await dialogue_run('55 Prozent.', cid)
+                assert same == cid and changes == ['start', 80, 55] and not continuation(result)
+                assert len(calls) == before
+                result, cid, _, proc = await dialogue_run(
+                    'Mach das Farbwechselbad an, Helligkeit 120 Prozent')
+                assert continuation(result) and changes == ['start', 80, 55]
+                proc._conversation_data._nabu_brightness = (proc._conversation_data._nabu_brightness[0], 0, 'preset')
+                result, _, _, _ = await dialogue_run('40 Prozent', cid)
+                assert changes == ['start', 80, 55], 'expired clarification executed'
+                assert nabu._brightness_request('40 Prozent', None) is None
+                for phrase in ('Nicht das Farbwechselbad an Helligkeit 80%',
+                               'Mach das Farbwechselbad an. Helligkeit 80% und spiele Musik'):
+                    assert nabu._brightness_request(phrase) is None
+                print('PASS local preset, percent, scoped clarification, malformed commands', flush=True)
+
                 before = len(calls)
                 result, cid, _, proc = await dialogue_run('Gesprächsmodus starten')
                 assert result['processed_locally'] and continuation(result)
@@ -735,12 +778,16 @@ async def main():
                 assert proc._conversation_data.continue_conversation_agent is None
                 print('PASS native imperative continuation, ordinary final answer, once-only contextual prompt', flush=True)
 
-                # Ordinary commands still have the original 15-second
-                # ceiling; an incomplete command is not passed to the agent.
+                # First turn can cross 15 seconds without enabling continuous listening.
+                result, _, vad, proc = await dialogue_run(
+                    'Synthetischer Gesprächsbeitrag.', probabilities=[1.0]*180+[0.0]*20)
+                assert vad[0] > 18 and not vad[1] and vad[2] == 60.0, vad
+                assert not continuation(result)
+                # Hard ceiling still prevents dispatch.
                 before = len(calls)
                 result, _, vad, proc = await dialogue_run(
-                    'Schalte das Licht aus.', probabilities=[1.0]*170)
-                assert vad[1] and 14.7 <= vad[0] <= 15.1 and vad[2] == 15.0, vad
+                    'Schalte das Licht aus.', probabilities=[1.0]*630)
+                assert vad[1] and 59.7 <= vad[0] <= 60.1 and vad[2] == 60.0, vad
                 assert result['processed_locally'] and not continuation(result)
                 assert len(calls) == before
                 # No detected voice means no extension, even after opt-in.
