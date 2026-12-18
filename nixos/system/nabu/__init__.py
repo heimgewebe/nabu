@@ -303,35 +303,67 @@ _PRESET_LIGHTS = (
     "light.wohnzimmer_sonne", "light.wohnzimmer_kunterbunt",
     "light.wohnzimmer_sonnenschirm", "light.wohnzimmer_projektor_background",
 )
+_EXPLICIT_PERCENT = r"(?P<percent>[0-9]{1,3}) *(?:%|prozent)"
+
+
+def _preset_refinement(text):
+    """Recognize a complete, same-turn refinement of a living-room light command."""
+    import re
+
+    words = " ".join(text.casefold().split())
+    light = r"(?:(?:das )?licht|(?:die )?beleuchtung|(?:(?:die|alle) )?(?:lichter|lampen))"
+    command = re.fullmatch(
+        rf"(?:mach|schalt)e? (?:bitte )?(?:im wohnzimmer {light}|{light} im wohnzimmer)"
+        r" (?:an|ein)[,.]? und zwar[,:]?(?: (?:ähm|äh),?)?(?: (.*?))?[.!]?",
+        words,
+    )
+    if command is None:
+        return None
+
+    detail = command[1] or ""
+    preset = r"(?:nur )?(?:das )?farbwechsel ?bad"
+    match = re.fullmatch(
+        rf"{preset}(?:(?P<level>[,.:]? (?:mit )?helligkeit(?: auf)?| (?:mit|auf))"
+        rf"(?: (?:{_EXPLICIT_PERCENT}|[0-9]{{1,3}}))?)?",
+        detail,
+    )
+    if match:
+        if match["level"] is None:
+            return "start_preset", None
+        return "preset", int(match["percent"]) if match["percent"] else None
+    if detail in ("", "..", "…") or re.fullmatch(
+        rf"{preset}(?: aus|, nein|,? oder(?: [\w ….-]+)?)", detail,
+    ):
+        return "clarify_preset", None
+    return None
 
 
 def _brightness_request(text, pending=None):
     """Only unambiguous full utterances. Never guess a missing number."""
     import re
     words = " ".join(text.lower().split()).rstrip(".!?")
-    percent = r"([0-9]{1,3}) *(?:%|prozent)"
     start = (r"(?:mach|schalt)e? (?:im wohnzimmer )?(?:das )?farbwechsel ?bad "
              r"(?:im wohnzimmer )?(?:an|ein)[.,]? (?:mit )?helligkeit(?: auf)?")
     adjust = (r"(?:stell|setz)e? (?:die )?helligkeit (?:aller |der )?"
               r"(?:lampen|lichter) im wohnzimmer auf")
     for action, prefix in (("preset", start), ("adjust", adjust)):
-        match = re.fullmatch(prefix + r"(?: " + percent + r")?", words)
+        match = re.fullmatch(prefix + r"(?: " + _EXPLICIT_PERCENT + r")?", words)
         if match:
-            return action, int(match[1]) if match[1] else None
-    if pending and (match := re.fullmatch(percent, words)):
-        return pending, int(match[1])
+            return action, int(match["percent"]) if match["percent"] else None
+    if pending and (match := re.fullmatch(_EXPLICIT_PERCENT, words)):
+        return pending, int(match["percent"])
     if re.fullmatch(r"(?:um |ähm,? )?stelle? (?:die )?helligkeit (?:aller |der )?"
                     r"(?:lappen|lampen|lichter) (?:beim|im) wohnzimmer auf", words):
         return "unclear", None
     return None
 
 
-async def _apply_brightness(hass, context, action, pct):
-    """Use the installed preset, preserving HA authorization and laser exclusion."""
+async def _apply_preset_lighting(hass, context, action, pct):
+    """Use the installed preset and change brightness only with a percentage."""
     from homeassistant.exceptions import HomeAssistantError
     import asyncio
 
-    preset = action == "preset"
+    preset = action in ("preset", "start_preset")
     automation = "automation.wohnzimmer_farbwechselbad"
     laser = "light.wohnzimmer_projektor_laser"
     targets = _PRESET_LIGHTS
@@ -339,20 +371,24 @@ async def _apply_brightness(hass, context, action, pct):
         return "Das Farbwechselbad ist aus. Bitte nenne die einzelnen Lampen.", False
     if preset and not hass.services.has_service("script", "farbwechselbad_starten"):
         return "Das Farbwechselbad ist derzeit nicht verfügbar.", False
-    for entity in targets:
-        state = hass.states.get(entity)
-        if (not state or state.state in ("unknown", "unavailable")
-                or not set(state.attributes.get("supported_color_modes") or ()) &
-                (_COLOR_OR_TEMP_MODES | {"brightness", "white"})):
-            return "Ich kann die Helligkeit nicht für alle Lampen einstellen.", False
+    if pct is not None:
+        for entity in targets:
+            state = hass.states.get(entity)
+            if (not state or state.state in ("unknown", "unavailable")
+                    or not set(state.attributes.get("supported_color_modes") or ()) &
+                    (_COLOR_OR_TEMP_MODES | {"brightness", "white"})):
+                return "Ich kann die Helligkeit nicht für alle Lampen einstellen.", False
     try:
         if preset:
             await hass.services.async_call("script", "farbwechselbad_starten", {},
                                            blocking=True, context=context)
-        await hass.services.async_call("light", "turn_on", {
-            "entity_id": list(targets), "brightness_pct": pct,
-        }, blocking=True, context=context)
+        if pct is not None:
+            await hass.services.async_call("light", "turn_on", {
+                "entity_id": list(targets), "brightness_pct": pct,
+            }, blocking=True, context=context)
     except HomeAssistantError:
+        if pct is None:
+            return "Ich konnte das Farbwechselbad nicht starten.", False
         return "Beim Einstellen ist ein Fehler aufgetreten. Bitte prüfe die Lampen.", False
     for attempt in range(16):
         if attempt:
@@ -362,8 +398,11 @@ async def _apply_brightness(hass, context, action, pct):
                 and hass.states.get(automation).attributes.get("current", 0)):
             continue
         if all((s := hass.states.get(entity)) and s.state == "on"
-               and isinstance(value := s.attributes.get("brightness"), (float, int))
-               and abs(value - round(255 * pct / 100)) <= 2 for entity in targets):
+               and (pct is None or (
+                   isinstance(value := s.attributes.get("brightness"), (float, int))
+                   and abs(value - round(255 * pct / 100)) <= 2)) for entity in targets):
+            if pct is None:
+                return "Farbwechselbad gestartet.", True
             name = "Farbwechselbad" if preset else "Die vier Lampen des Farbwechselbads"
             return f"{name} auf {pct} Prozent.", True
     return "Ich konnte den gewünschten Zustand nicht vollständig bestätigen.", False
@@ -540,7 +579,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
             result.continue_conversation = True
         return result
 
-    async def respond(self, intent_input, conversation_id, speech, command, mode, keep, *, brightness=None):
+    async def respond(self, intent_input, conversation_id, speech, command, mode, keep, *, lighting=None):
         host = self.host
         user_input = conversation.ConversationInput(
             text=intent_input, context=host.context, conversation_id=conversation_id,
@@ -557,10 +596,11 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
                 async_get_chat_session(hass, conversation_id, context=host.context) as session,
                 conversation.async_get_chat_log(hass, session, user_input) as chat_log,
             ):
-                if brightness is not None:
+                if lighting is not None:
                     started = time.monotonic()
-                    speech, confirmed = await _apply_brightness(hass, host.context, *brightness)
-                    _LOGGER.info("NABU brightness confirmed=%s latency_ms=%d", confirmed,
+                    speech, confirmed = await _apply_preset_lighting(hass, host.context, *lighting)
+                    operation = "preset start" if lighting[0] == "start_preset" else "brightness"
+                    _LOGGER.info("NABU %s confirmed=%s latency_ms=%d", operation, confirmed,
                                  (time.monotonic() - started) * 1000)
                 if command == "start":
                     self._conversation_data._nabu_dialogue = {
@@ -599,6 +639,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
                 self, intent_input, conversation_id, conversation_extra_system_prompt)
         mode = active_mode(self)
         data = self._conversation_data
+        agent_only = self._intent_agent_only
         pending = getattr(data, "_nabu_brightness", None)
         data._nabu_brightness = None
         pending_action = None
@@ -628,7 +669,9 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
             return await respond(self, intent_input, conversation_id,
                 "Gespräch beendet.", command, mode, False)
 
-        request = _brightness_request(intent_input, pending_action)
+        # A same-turn refinement never consumes a dialogue or brightness follow-up.
+        request = None if agent_only else _preset_refinement(intent_input)
+        request = request or _brightness_request(intent_input, pending_action)
         # Leave ordinary room commands outside the running preset to HA.
         if (request and request[0] == "adjust" and request[1] is not None
                 and not pending_action
@@ -637,22 +680,25 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         if request and (not self._intent_agent_only or pending_action
                         or (mode and mode["native_fallback_next"])):
             action, pct = request
-            if action == "unclear":
+            speech = None
+            keep = False
+            if action == "clarify_preset":
+                speech = ("Was soll mit dem Licht im Wohnzimmer passieren? "
+                          "Bitte wiederhole den ganzen Befehl.")
+                keep = True
+            elif action == "unclear":
                 speech = "Welche Lampen und wie viel Prozent? Bitte wiederhole den ganzen Befehl."
                 keep = True
-            elif pct is None or not 1 <= pct <= 100:
+            elif action != "start_preset" and (pct is None or not 1 <= pct <= 100):
                 speech = ("Auf wie viel Prozent soll ich das Farbwechselbad stellen?"
                           if action == "preset" else
                           "Auf wie viel Prozent sollen die vier Lampen des Farbwechselbads?")
                 keep = True
-            else:
-                speech = None
-                keep = False
             result = await respond(self, intent_input, conversation_id, speech, None, mode, keep,
-                                   brightness=None if keep else (action, pct))
+                                   lighting=None if keep else (action, pct))
             if keep:
                 data._nabu_brightness = (binding(self), time.monotonic() + 30,
-                                         action if action != "unclear" else None)
+                                         action if action in ("preset", "adjust") else None)
             return result
 
         previous_agent_only = self._intent_agent_only

@@ -696,12 +696,17 @@ async def main():
                         hass.states.async_set(light, 'on', {
                             'supported_color_modes': ['xy'], 'brightness': value})
                 set_lights(50)
+                laser_off_after_start = True
                 async def start_preset(call):
+                    assert not call.data and call.context.user_id == a.id
                     changes.append('start')
                     hass.states.async_set('automation.wohnzimmer_farbwechselbad', 'on', {'current': 1})
-                    hass.states.async_set('light.wohnzimmer_projektor_laser', 'off')
+                    if laser_off_after_start:
+                        hass.states.async_set('light.wohnzimmer_projektor_laser', 'off')
+                    set_lights(50)
                 async def change_brightness(call):
                     assert tuple(call.data['entity_id']) == nabu._PRESET_LIGHTS
+                    assert call.context.user_id == a.id
                     changes.append(call.data['brightness_pct'])
                     set_lights(round(changes[-1] * 255 / 100))
                 hass.services.async_register('script', 'farbwechselbad_starten', start_preset)
@@ -731,6 +736,77 @@ async def main():
                                'Mach das Farbwechselbad an. Helligkeit 80% und spiele Musik'):
                     assert nabu._brightness_request(phrase) is None
                 print('PASS local preset, percent, scoped clarification, malformed commands', flush=True)
+
+                # All phrases below are synthetic. The preset stub is the only
+                # service that may run without an explicit percentage.
+                refinement = 'Schalte im Wohnzimmer die Beleuchtung ein, und zwar äh, das Farbwechselbad.'
+                changes.clear()
+                for light in nabu._PRESET_LIGHTS:
+                    hass.states.async_set(light, 'off')
+                hass.states.async_set('automation.wohnzimmer_farbwechselbad', 'off')
+                before = len(calls)
+                result, cid, _, _ = await dialogue_run(refinement)
+                assert result['processed_locally'] and not continuation(result)
+                assert native_speech(result) == 'Farbwechselbad gestartet.'
+                assert changes == ['start'] and len(calls) == before
+                assert all(hass.states.get(light).attributes['brightness'] == 50
+                           for light in nabu._PRESET_LIGHTS)
+
+                # Mentioning the preset in a later turn cannot replay the start.
+                result, same, _, _ = await dialogue_run('Und zwar das Farbwechselbad.', cid)
+                assert same == cid and not result['processed_locally']
+                assert changes == ['start'] and len(calls) == before + 1
+
+                changes.clear()
+                before = len(calls)
+                result, _, _, _ = await dialogue_run(
+                    'Mach die Lampen im Wohnzimmer an, und zwar das Farbwechselbad auf 65 Prozent.')
+                assert result['processed_locally'] and not continuation(result)
+                assert '65 Prozent' in native_speech(result)
+                assert changes == ['start', 65] and len(calls) == before
+
+                changes.clear()
+                result, cid, _, _ = await dialogue_run(
+                    'Schalte die Lampen im Wohnzimmer ein, und zwar das Farbwechselbad oder …')
+                assert result['processed_locally'] and continuation(result)
+                assert 'wiederhole' in native_speech(result) and not changes and len(calls) == before
+                await dialogue_run('65 Prozent.', cid)
+                assert not changes, 'ambiguous refinement left an actionable brightness follow-up'
+
+                for phrase in (
+                    'Schalte das Licht im Wohnzimmer nicht ein, und zwar das Farbwechselbad.',
+                    'Schalte im Wohnzimmer die Beleuchtung ein, und zwar nicht das Farbwechselbad.',
+                    'Ich zitiere: Schalte im Wohnzimmer die Beleuchtung ein, und zwar das Farbwechselbad.',
+                    'Schalte das Licht im Wohnzimmer ein, und zwar das Farbwechselbad?',
+                    'Schalte in der Küche die Beleuchtung ein, und zwar das Farbwechselbad.',
+                    'Schalte im Wohnzimmer die Beleuchtung ein, und zwar das Farbwechselbad und den Laser.',
+                ):
+                    result, _, _, _ = await dialogue_run(phrase)
+                    assert not result['processed_locally'] and not changes, phrase
+
+                # Neither model-only nor opt-in dialogue follow-ups may acquire
+                # the new shortcut. The existing percentage reply still works.
+                for opening in ('Synthetische Modellrückfrage auslösen.', 'Gesprächsmodus starten',
+                                'Mach das Farbwechselbad an. Helligkeit auf.'):
+                    result, cid, _, _ = await dialogue_run(opening)
+                    assert continuation(result)
+                    result, same, _, _ = await dialogue_run(refinement, cid)
+                    assert same == cid and not result['processed_locally'] and not changes
+
+                before = len(calls)
+                result, _, vad, _ = await dialogue_run(refinement, probabilities=[1.0]*630)
+                assert vad[1] and result['processed_locally'] and not continuation(result)
+                assert 'Aufnahmegrenze' in native_speech(result) and not changes and len(calls) == before
+
+                laser = 'light.wohnzimmer_projektor_laser'
+                hass.states.async_set(laser, 'on')
+                laser_off_after_start = False
+                before = len(calls)
+                result, _, _, _ = await dialogue_run(refinement)
+                assert result['processed_locally'] and not continuation(result)
+                assert 'nicht vollständig bestätigen' in native_speech(result)
+                assert changes == ['start'] and len(calls) == before and hass.states.is_state(laser, 'on')
+                print('PASS same-turn preset, explicit percent, ambiguity, follow-up, and laser confirmation', flush=True)
 
                 before = len(calls)
                 result, cid, _, proc = await dialogue_run('Gesprächsmodus starten')
