@@ -158,6 +158,31 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                     with patch.object(family, "full_http", AsyncMock(side_effect=[invalid, family.FamilyUnavailable()])):
                         self.assertEqual((await self.execute(request))["status"], "unknown")
 
+    async def test_day_plan_replies_are_private_bounded_and_optional(self):
+        empty = {"items": [], "truncated": False}
+        base = {"schema_version": 1, "from": "2027-06-02", "events": empty,
+                "tasks": empty, "shopping": empty}
+        due = {"event_id": ITEM, "visibility": "private", "title": "Synthetic outing",
+               "due": "2027-06-01", "due_state": "before_day"}
+        command = family.native_full_query("Was habe ich heute vor?")
+        valid = base | {"reply_deadlines": {"items": [due], "truncated": True}}
+        with patch.object(family, "full_http", AsyncMock(return_value=valid)):
+            answer = await family.full_voice(self.execute, command)
+            self.assertTrue(answer.startswith("Offene Rückmeldungen: Synthetic outing, Antwort bis 01.06.2027"))
+            self.assertIn("Ausschnitt", answer)
+            with self.assertRaises(family.FamilyUnavailable):
+                await self.execute({"kind": "event", "action": "day_plan", "scope": "shared"})
+        for plan in (base, base | {"reply_deadlines": empty}):
+            with patch.object(family, "full_http", AsyncMock(return_value=plan)):
+                self.assertNotIn("Rückmeldungen", await family.full_voice(self.execute, command))
+        for bad in (None, {"items": [due] * 51, "truncated": True},
+                    empty | {"items": [due | {"due": "2027-06-03"}]},
+                    empty | {"items": [due | {"due_state": "on_day"}]},
+                    empty | {"items": [due | {"title": "bad\ntext"}]}):
+            with patch.object(family, "full_http", AsyncMock(return_value=base | {"reply_deadlines": bad})):
+                with self.assertRaises(family.FamilyUnavailable):
+                    await family.full_voice(self.execute, command)
+
     async def test_visible_and_shared_readback(self):
         request = {"kind": "task", "action": "search"}
         valid = {"schema_version": 1, "kind": "task", "items": [row()], "truncated": False}
