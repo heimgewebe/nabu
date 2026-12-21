@@ -136,6 +136,11 @@ entgegen:
 | task | search, get, operation | create, update, remove, completion, claim, release, prepare |
 | shopping | search, get, operation | create, update, remove, completion |
 
+Der persönliche Tagesplan nennt offene Rückmeldungen bis zum abgefragten
+Tag vor den übrigen Listen. Er nennt Titel und Antwortdatum, ohne
+Mailinhalte vorzulesen. Fehlt die Gruppe bei älteren Servern, bleiben die
+übrigen Angaben nutzbar. Die gemeinsame Widget-Abfrage bleibt unverändert.
+
 Anlage verlangt explizite Sichtbarkeit und eine Operations-UUID; Änderung
 zusätzlich die eindeutige Objekt-ID und gelesene Revision. Vorbereitung
 bindet die Termin-ID, dessen Revision, Titel, Vorlauf und die vom Termin geerbte Sichtbarkeit.

@@ -505,6 +505,28 @@ def _read_group(group, scope, *, event_occurrence=False):
         _read_row(row, scope, event_occurrence=event_occurrence)
 
 
+def _check_reply_deadlines(plan, scope):
+    # Older servers omit this additive section. These are event references,
+    # not editable task rows and not occurrences with a revision.
+    if "reply_deadlines" not in plan:
+        return
+    group = plan["reply_deadlines"]
+    if (not isinstance(group, dict) or type(group.get("truncated")) is not bool
+            or not isinstance(group.get("items"), list) or len(group["items"]) > 50):
+        raise ValueError("invalid reply deadlines")
+    day = _date(plan["from"])
+    for row in group["items"]:
+        if not isinstance(row, dict) or row.get("visibility") not in ("private", "shared"):
+            raise ValueError("invalid reply deadline")
+        if scope == "shared" and row["visibility"] != "shared":
+            raise ValueError("invalid reply visibility")
+        _uuid_text(row["event_id"])
+        _text(row["title"])
+        due = _date(row["due"])
+        if due > day or row.get("due_state") != ("before_day" if due < day else "on_day"):
+            raise ValueError("invalid reply date")
+
+
 def _readback(result, data):
     kind, action, scope = data["kind"], data["action"], data.get("scope", "visible")
     if action == "get":
@@ -519,6 +541,7 @@ def _readback(result, data):
         if action == "day_plan":
             for key in ("tasks", "shopping"):
                 _read_group(result[key], scope)
+            _check_reply_deadlines(result, scope)
         elif "task_deadlines" in result:
             _read_group(result["task_deadlines"], scope)
     else:
@@ -753,6 +776,10 @@ async def full_voice(execute, command):
         result = await execute(query)
         if action == "day_plan":
             groups = [(k, result[k]) for k in ("events", "tasks", "shopping")]
+            replies = result.get("reply_deadlines")
+            if replies and (replies["items"] or replies["truncated"]):
+                # State the outstanding deadlines before long lists consume the speech budget.
+                groups.insert(0, ("reply_deadlines", replies))
         elif kind == "event":
             groups = [("events", result["events"])]
         else:
@@ -766,13 +793,16 @@ async def full_voice(execute, command):
                 if label == "events":
                     name = (_time(row["start_at"])[:16].replace("T", " ") + " Uhr: " + name
                             if row.get("start_at") else str(row.get("start", "")) + " ganztägig: " + name)
+                elif label == "reply_deadlines":
+                    name += ", Antwort bis " + _date(row["due"]).strftime("%d.%m.%Y")
                 elif row.get("due"):
                     name += ", fällig " + _date(row["due"]).strftime("%d.%m.")
                 elif row.get("quantity"):
                     name += ", " + _text(row["quantity"], 100)
                 names.append(name)
             suffix = " (Ausschnitt)" if group.get("truncated") or len(rows) > 8 else ""
-            label = {"events": "Termine", "tasks": "Aufgaben", "task": "Aufgaben", "shopping": "Einkauf"}[label]
+            label = {"events": "Termine", "tasks": "Aufgaben", "task": "Aufgaben",
+                     "shopping": "Einkauf", "reply_deadlines": "Offene Rückmeldungen"}[label]
             segments.append(label + ": " + ("; ".join(names) if names else "keine Einträge") + suffix)
         return ". ".join(segments)[:1600]
     title = _voice_title(command[2])
