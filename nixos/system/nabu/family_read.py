@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from types import MappingProxyType
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -580,7 +581,348 @@ async def full_operation(policy, device, data):
                     "operation_id": payload["operation_id"], "status": "unknown"}
 
 
-def native_full_query(text, *, allow_natural=True):
+class AmbiguousFamilyCommand(ValueError):
+    """Spoken rejection for negated, multi-action, or ambiguous family mutations."""
+
+
+_NEGATION_RE = re.compile(
+    r"\b(?:nicht|nichts|nie|niemals|kein|keine|keinen|keinem|keiner|keines|ohne)\b",
+    re.IGNORECASE,
+)
+_MULTI_CMD_RE = re.compile(
+    r"\b(?:und|oder|sowie|außerdem|danach|anschließend)\b|;",
+    re.IGNORECASE,
+)
+_QUESTION_START_RE = re.compile(
+    r"^(?:wie|was|wann|wo|warum|wieso|weshalb|wer|welche[rsmn]?|"
+    r"kann\s+ich|können\s+wir|könnte\s+ich|könnten\s+wir|würdest\s+du|"
+    r"wenn\s+ich|angenommen)\b",
+    re.IGNORECASE,
+)
+_SOLL_ICH_RE = re.compile(r"^(?:soll\s+ich|sollen\s+wir|sollte\s+ich)\b", re.IGNORECASE)
+_PRIVATE_VIS_RE = re.compile(
+    r"\b(?:privat(?:e|en|er|es)?|nur\s+für\s+mich|persönlich(?:e|en)?)\b",
+    re.IGNORECASE,
+)
+_SHARED_VIS_RE = re.compile(
+    r"\b(?:gemeinsam(?:e|en|er|es)?|unsere(?:r|n|m)?|familien(?:termin|aufgabe|kalender|einkaufsliste)?|"
+    r"für\s+(?:uns|alle|die\s+familie))\b",
+    re.IGNORECASE,
+)
+_WEEKDAYS = {
+    "montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3,
+    "freitag": 4, "samstag": 5, "sonnabend": 5, "sonntag": 6,
+}
+_WEEKDAY_LABELS = {
+    0: "Montag", 1: "Dienstag", 2: "Mittwoch", 3: "Donnerstag",
+    4: "Freitag", 5: "Samstag", 6: "Sonntag",
+}
+_MONTHS = {
+    "januar": 1, "februar": 2, "märz": 3, "maerz": 3, "april": 4,
+    "mai": 5, "juni": 6, "juli": 7, "august": 8, "september": 9,
+    "oktober": 10, "november": 11, "dezember": 12,
+}
+_AMBIGUOUS_WEEKDAY_RE = re.compile(
+    r"\b(?:am\s+)?(nächste[nrsm]?|kommende[nrsm]?|diese[nrsm]?|übernächste[nrsm]?)\s+("
+    + "|".join(_WEEKDAYS) + r")\b",
+    re.IGNORECASE,
+)
+_VAGUE_TIME_RE = re.compile(
+    r"\b(?:irgendwann|bald|demnächst|nächste\s+woche|gelegentlich)\b",
+    re.IGNORECASE,
+)
+_DE_DATE_RE = re.compile(
+    r"\b(?:am\s+)?(\d{1,2})\.\s*(?:(\d{1,2})\.|(" + "|".join(_MONTHS) + r"))\s*(\d{4})?(?!\d)",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b(?:am\s+)?(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_REL_DAY_RE = re.compile(r"\b(heute|morgen|übermorgen)\b", re.IGNORECASE)
+_PLAIN_WEEKDAY_RE = re.compile(r"\b(?:am\s+)?(" + "|".join(_WEEKDAYS) + r")\b", re.IGNORECASE)
+_TIME_RANGE_RE = re.compile(
+    r"\b(?:von\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr\s*)?(?:bis|-)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr)?\b",
+    re.IGNORECASE,
+)
+_TIME_SINGLE_RE = re.compile(r"\b(?:um|ab)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr)?\b", re.IGNORECASE)
+_ALL_DAY_RE = re.compile(r"\b(?:ganztägig|ganztags|den\s+ganzen\s+tag)\b", re.IGNORECASE)
+
+
+def _strip_spans(text, spans):
+    kept = [sp for sp in spans if sp is not None]
+    out = text
+    for start, end in sorted(kept, reverse=True):
+        out = out[:start] + " " + out[end:]
+    return " ".join(out.split())
+
+
+def _explicit_visibility(text):
+    has_priv = bool(_PRIVATE_VIS_RE.search(text))
+    has_shared = bool(_SHARED_VIS_RE.search(text))
+    if has_priv and not has_shared:
+        return "private"
+    if has_shared and not has_priv:
+        return "shared"
+    return None
+
+
+def _resolve_natural_date(phrase, today):
+    """Return (iso_date, span, clarify_question). Never slice via casefold()."""
+    amb = _AMBIGUOUS_WEEKDAY_RE.search(phrase)
+    if amb:
+        wd = _WEEKDAYS[amb[2].casefold()]
+        delta = (wd - today.weekday()) % 7
+        d1 = today + timedelta(days=delta or 7)
+        d2 = d1 + timedelta(days=7)
+        label = _WEEKDAY_LABELS[wd]
+        return None, amb.span(), (
+            f"Meinst du {label}, den {d1.strftime('%d.%m.%Y')}, oder {label}, den {d2.strftime('%d.%m.%Y')}?"
+        )
+    vague = _VAGUE_TIME_RE.search(phrase)
+    if vague:
+        return None, vague.span(), "Für welches konkrete Datum soll ich den Termin anlegen?"
+    iso_m = _ISO_DATE_RE.search(phrase)
+    if iso_m:
+        try:
+            return date.fromisoformat(iso_m[1]).isoformat(), iso_m.span(), ""
+        except ValueError:
+            return None, iso_m.span(), "Das Datum ist ungültig. Welches Datum meinst du?"
+    de_m = _DE_DATE_RE.search(phrase)
+    if de_m:
+        day_n = int(de_m[1])
+        mon_n = int(de_m[2]) if de_m[2] else _MONTHS[de_m[3].casefold()]
+        yr_n = int(de_m[4]) if de_m[4] else today.year
+        try:
+            cand = date(yr_n, mon_n, day_n)
+            if not de_m[4] and cand < today:
+                cand = date(yr_n + 1, mon_n, day_n)
+            return cand.isoformat(), de_m.span(), ""
+        except ValueError:
+            return None, de_m.span(), "Das Datum ist ungültig. Welches Datum meinst du?"
+    rel_m = _REL_DAY_RE.search(phrase)
+    if rel_m:
+        offsets = {"heute": 0, "morgen": 1, "übermorgen": 2}
+        return (today + timedelta(days=offsets[rel_m[1].casefold()])).isoformat(), rel_m.span(), ""
+    wd_m = _PLAIN_WEEKDAY_RE.search(phrase)
+    if wd_m:
+        wd = _WEEKDAYS[wd_m[1].casefold()]
+        delta = (wd - today.weekday()) % 7
+        if delta == 0:
+            d_today = today
+            d_next = today + timedelta(days=7)
+            label = _WEEKDAY_LABELS[wd]
+            return None, wd_m.span(), (
+                f"Meinst du heute ({label}, {d_today.strftime('%d.%m.%Y')}) "
+                f"oder nächsten {label} ({d_next.strftime('%d.%m.%Y')})?"
+            )
+        return (today + timedelta(days=delta)).isoformat(), wd_m.span(), ""
+    return None, None, ""
+
+
+def _resolve_natural_times(text):
+    """Return (start_t, end_t, span, error_question)."""
+    range_m = _TIME_RANGE_RE.search(text)
+    if range_m:
+        h1, m1 = int(range_m[1]), int(range_m[2] or 0)
+        h2, m2 = int(range_m[3]), int(range_m[4] or 0)
+        if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59):
+            return None, None, range_m.span(), "Diese Uhrzeit ist ungültig. Welche Uhrzeit soll ich eintragen?"
+        t1, t2 = f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}"
+        if t1 >= t2:
+            return None, None, range_m.span(), (
+                "Die Endzeit muss nach der Startzeit liegen. Welche Uhrzeit soll ich eintragen?"
+            )
+        return t1, t2, range_m.span(), ""
+    single_m = _TIME_SINGLE_RE.search(text)
+    if single_m:
+        h1, m1 = int(single_m[1]), int(single_m[2] or 0)
+        if not (0 <= h1 <= 23 and 0 <= m1 <= 59):
+            return None, None, single_m.span(), "Diese Uhrzeit ist ungültig. Welche Uhrzeit soll ich eintragen?"
+        return f"{h1:02d}:{m1:02d}", None, single_m.span(), ""
+    return None, None, None, ""
+
+
+def _clean_natural_event_title(remainder):
+    text = re.sub(
+        r"^(?:bitte\s+)?(?:leg(?:e)?|trag(?:e)?|erstell(?:e)?)\s+",
+        "", remainder.strip(), flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s+(?:anlegen|eintragen|an|ein)$", "", text.strip(), flags=re.IGNORECASE)
+    text = re.sub(
+        r"\b(?:ein(?:en)?\s+)?(?:(?:privat(?:en|er|e|es)?|gemeinsam(?:en|er|e|es)?)\s+)?"
+        r"(?:familien)?termin\b",
+        " ", text, flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"\b(?:im\s+kalender|in\s+den\s+kalender|für\s+die\s+familie|für\s+uns|für\s+alle|nur\s+für\s+mich)\b",
+        " ", text, flags=re.IGNORECASE,
+    )
+    text = re.sub(r"^(?:namens|mit\s+titel)\s+", "", " ".join(text.split()), flags=re.IGNORECASE)
+    text = re.sub(r"\s+(?:anlegen|eintragen|an|ein)$", "", text.strip(), flags=re.IGNORECASE)
+    return " ".join(text.split()).strip(" :,-.?!")
+
+
+def _draft_missing_prompt(draft):
+    kind_label = "Termin" if draft["kind"] == "event" else "Aufgabe"
+    if not draft.get("title"):
+        when = draft.get("day") or ""
+        if when and draft.get("start_time"):
+            when = f" am {when} um {draft['start_time']} Uhr"
+        elif when:
+            when = f" am {when}"
+        return "title", f"Wie soll der {kind_label}{when} heißen?"
+    if draft["kind"] == "event" and not draft.get("day"):
+        return "day", draft.get("day_prompt") or f"Für welches Datum soll ich den Termin „{draft['title']}“ anlegen?"
+    if draft["kind"] == "event" and not draft.get("start_time") and not draft.get("all_day"):
+        return "time", (
+            draft.get("time_prompt")
+            or f"Um welche Uhrzeit beginnt „{draft['title']}“ am {draft['day']} (oder ganztägig)?"
+        )
+    if not draft.get("visibility"):
+        pronoun = "den Termin" if draft["kind"] == "event" else "die Aufgabe"
+        return "visibility", f"Soll ich {pronoun} „{draft['title']}“ privat oder gemeinsam eintragen?"
+    return "", ""
+
+
+def _draft_to_command(draft):
+    op_id = draft.get("operation_id") or str(uuid4())
+    if draft["kind"] == "event":
+        return (
+            "create_event", "event", draft["title"], draft["visibility"],
+            draft["day"], draft.get("start_time"), draft.get("end_time"), op_id,
+        )
+    return ("create", draft["kind"], draft["title"], draft["visibility"], op_id)
+
+
+@dataclass
+class PendingFamilyDraft:
+    owner: str
+    pipeline: str
+    conversation_id: str
+    draft: dict
+    missing: str
+    expires_at: float
+
+
+class FamilyClarificationStore:
+    """Short-lived owner-, pipeline-, and conversation-bound slot filler (60s TTL)."""
+
+    TTL_SECONDS = 60.0
+    MAX_ITEMS = 64
+
+    def __init__(self):
+        self._items: dict[tuple[str, str, str], PendingFamilyDraft] = {}
+
+    def _prune(self, now_mono: float):
+        expired = [k for k, v in self._items.items() if v.expires_at <= now_mono]
+        for k in expired:
+            self._items.pop(k, None)
+
+    def bind(self, *, owner: str, pipeline: str, conversation_id: str, draft: dict,
+             now_mono: float | None = None):
+        if not (identity(owner) and identity(pipeline) and identity(conversation_id)):
+            return
+        now = time.monotonic() if now_mono is None else now_mono
+        self._prune(now)
+        missing, _ = _draft_missing_prompt(draft)
+        if not missing:
+            return
+        if len(self._items) >= self.MAX_ITEMS:
+            oldest = min(self._items, key=lambda k: self._items[k].expires_at)
+            self._items.pop(oldest, None)
+        merged = dict(draft)
+        merged.setdefault("operation_id", str(uuid4()))
+        self._items[(owner, pipeline, conversation_id)] = PendingFamilyDraft(
+            owner=owner, pipeline=pipeline, conversation_id=conversation_id,
+            draft=merged, missing=missing, expires_at=now + self.TTL_SECONDS,
+        )
+
+    def clear(self, *, owner: str, pipeline: str, conversation_id: str):
+        self._items.pop((owner, pipeline, conversation_id), None)
+
+    def consume(self, *, owner: str, pipeline: str, conversation_id: str, text: str,
+                today: date | None = None, now_mono: float | None = None):
+        if not isinstance(text, str):
+            return None
+        now = time.monotonic() if now_mono is None else now_mono
+        self._prune(now)
+        key = (owner, pipeline, conversation_id)
+        entry = self._items.get(key)
+        if entry is None:
+            return None
+        raw = " ".join(text.split()).strip()
+        if not raw or "?" in raw or _QUESTION_START_RE.search(raw):
+            return None
+        cleaned = raw.rstrip(".!")
+        if cleaned.casefold() in ("abbrechen", "stopp", "nein", "doch nicht", "nichts"):
+            self._items.pop(key, None)
+            return ("clarify", "Alles klar, ich habe nichts eingetragen.")
+        if _NEGATION_RE.search(cleaned) or _MULTI_CMD_RE.search(cleaned):
+            return None
+        ref_day = today or datetime.now(ZONE).date()
+        draft = dict(entry.draft)
+        progressed = False
+
+        if entry.missing in ("day", "time"):
+            day_iso, day_span, day_q = _resolve_natural_date(cleaned, ref_day)
+            rest = _strip_spans(cleaned, [day_span])
+            start_t, end_t, _, time_err = _resolve_natural_times(rest)
+            all_day = bool(_ALL_DAY_RE.search(cleaned))
+            vis = _explicit_visibility(cleaned)
+            if day_q or time_err:
+                draft["day_prompt"] = day_q
+                draft["time_prompt"] = time_err
+                missing, prompt = _draft_missing_prompt(draft)
+                entry.draft, entry.missing, entry.expires_at = draft, missing, now + self.TTL_SECONDS
+                return ("clarify", day_q or time_err, draft)
+            if day_iso and not draft.get("day"):
+                draft["day"] = day_iso
+                draft.pop("day_prompt", None)
+                progressed = True
+            if (start_t or all_day) and not draft.get("start_time") and not draft.get("all_day"):
+                draft["start_time"] = start_t
+                draft["end_time"] = end_t
+                draft["all_day"] = all_day
+                draft.pop("time_prompt", None)
+                progressed = True
+            if vis and not draft.get("visibility"):
+                draft["visibility"] = vis
+        elif entry.missing == "visibility":
+            vis = _explicit_visibility(cleaned)
+            if vis:
+                draft["visibility"] = vis
+                progressed = True
+        elif entry.missing == "title":
+            if not re.search(r"\b(?:setz|leg|trag|lösch|erledig|familiengewebe)\w*\b", cleaned, re.IGNORECASE):
+                try:
+                    draft["title"] = _voice_title(cleaned)
+                    progressed = True
+                except ValueError:
+                    return None
+
+        if not progressed:
+            return None
+        missing, prompt = _draft_missing_prompt(draft)
+        if missing:
+            entry.draft = draft
+            entry.missing = missing
+            entry.expires_at = now + self.TTL_SECONDS
+            return ("clarify", prompt, draft)
+        self._items.pop(key, None)
+        return _draft_to_command(draft)
+
+
+def _check_natural_guards(raw_phrase, check_segment):
+    if _QUESTION_START_RE.search(raw_phrase):
+        return ("ignore",)
+    if "?" in raw_phrase or _SOLL_ICH_RE.search(raw_phrase):
+        return ("clarify", "Das klang nach einer Frage – ich habe nichts eingetragen. Sag bitte direkt Bescheid, wenn ich es anlegen soll.")
+    if _NEGATION_RE.search(check_segment):
+        return ("clarify", "Ich habe eine Verneinung erkannt und nichts eingetragen.")
+    if _MULTI_CMD_RE.search(check_segment):
+        return ("clarify", "Bitte nenne nur eine Änderung auf einmal, damit nichts falsch eingetragen wird.")
+    return None
+
+
+def native_full_query(text, *, allow_natural=True, today=None):
     """Explicit local family commands, before the general model/chat log.
 
     Recognized but unsupported/ambiguous commands fail closed. No inferred
@@ -589,31 +931,12 @@ def native_full_query(text, *, allow_natural=True):
     """
     if not isinstance(text, str):
         return None
-    phrase = " ".join(text.split()).rstrip("?!." )
+    raw_phrase = " ".join(text.split())
+    phrase = raw_phrase.rstrip("?!.")
     phrase = re.sub(r"^familiengewebe\s*[:,]\s*", "Familiengewebe ", phrase, flags=re.IGNORECASE)
     lower = phrase.casefold()
     if len(phrase) > 400:
         return ("unsupported",) if lower.startswith("familiengewebe ") else None
-    shared_add = re.fullmatch(
-        r"(?:bitte )?(?:setz(?:e)?|pack(?:e)?|schreib(?:e)?) (.+?) auf (?:unsere|die) (?:familien)?einkaufsliste",
-        phrase, re.IGNORECASE,
-    )
-    if allow_natural and shared_add:
-        return ("create", "shopping", shared_add.group(1), "shared")
-    if allow_natural and not lower.startswith("familiengewebe "):
-        natural_task = re.fullmatch(
-            r"(?:bitte )?(?:leg(?:e)?|erstell(?:e)?) (?:eine )?(?:(private|gemeinsame) )?aufgabe(?: an)?\s*[: ]*(.*)",
-            phrase, re.IGNORECASE,
-        )
-        if natural_task:
-            vis = "private" if (natural_task[1] or "").casefold() == "private" else "shared"
-            title = re.sub(r"\s+an$", "", (natural_task[2] or "").strip(), flags=re.IGNORECASE).strip()
-            if not title:
-                return ("clarify", "Wie soll die neue Aufgabe heißen?")
-            return ("create", "task", title, vis)
-        natural_event = _natural_event_query(phrase)
-        if natural_event is not None:
-            return natural_event
     natural_reads = {
         "was steht heute in meinem kalender": ("search", "event", "heute"),
         "was steht morgen in meinem kalender": ("search", "event", "morgen"),
@@ -624,8 +947,46 @@ def native_full_query(text, *, allow_natural=True):
     }
     if allow_natural and lower in natural_reads:
         return natural_reads[lower]
+    shared_add = re.fullmatch(
+        r"(?:bitte )?(?:setz(?:e)?|pack(?:e)?|schreib(?:e)?) (.+?) auf (?:unsere|die) (?:familien)?einkaufsliste",
+        phrase, re.IGNORECASE,
+    )
+    if allow_natural and shared_add:
+        if _QUESTION_START_RE.search(raw_phrase):
+            return None
+        if "?" in raw_phrase or _SOLL_ICH_RE.search(raw_phrase):
+            return ("clarify", "Das klang nach einer Frage – ich habe nichts auf die Einkaufsliste gesetzt.")
+        return ("create", "shopping", shared_add.group(1), "shared")
+    if allow_natural and not lower.startswith("familiengewebe "):
+        ref_day = today or datetime.now(ZONE).date()
+        natural_task = re.fullmatch(
+            r"(?:bitte )?(?:leg(?:e)?|erstell(?:e)?) (?:(?:eine|keine) )?(?:(private|gemeinsame) )?(?:(familien))?aufgabe(?: an)?(?:\s*:\s*(.*)|\s+(.*))?",
+            phrase, re.IGNORECASE,
+        )
+        if natural_task:
+            has_colon = ":" in raw_phrase
+            prefix_part = raw_phrase.split(":", 1)[0] if has_colon else raw_phrase
+            body_part = (natural_task[3] if natural_task[3] is not None else (natural_task[4] or "")).strip()
+            guard = _check_natural_guards(raw_phrase, prefix_part if has_colon else raw_phrase)
+            if guard is not None:
+                return None if guard[0] == "ignore" else guard
+            if has_colon and (_NEGATION_RE.search(body_part) or _MULTI_CMD_RE.search(body_part)):
+                return ("clarify", "Bitte nenne genau eine eindeutige Aufgabe ohne Verneinung.")
+            vis = ("private" if (natural_task[1] or "").casefold() == "private"
+                   else "shared" if (natural_task[1] or natural_task[2]) else _explicit_visibility(prefix_part))
+            title = re.sub(r"\s+an$", "", body_part, flags=re.IGNORECASE).strip(" :,-.?!")
+            draft = {"kind": "task", "title": title, "visibility": vis, "operation_id": str(uuid4())}
+            missing, prompt = _draft_missing_prompt(draft)
+            if missing:
+                return ("clarify", prompt, draft)
+            return ("create", "task", title, vis)
+        natural_event = _natural_event_query(raw_phrase, phrase, today=ref_day)
+        if natural_event is not None:
+            return None if natural_event[0] == "ignore" else natural_event
     if not lower.startswith("familiengewebe "):
         return None
+    if "?" in raw_phrase:
+        return ("unsupported",)
     command = phrase[len("familiengewebe "):]
     reads = {"tagesplan": ("day_plan", "event"), "termine": ("search", "event"),
              "aufgaben": ("search", "task"), "einkaufsliste": ("search", "shopping")}
@@ -638,6 +999,8 @@ def native_full_query(text, *, allow_natural=True):
         r"(privaten|gemeinsamen) termin anlegen (.+?) am (heute|morgen|\d{4}-\d{2}-\d{2})"
         r"(?: von (\d{2}:\d{2}) bis (\d{2}:\d{2}))?", command, re.IGNORECASE)
     if event:
+        if event[4] and event[5] and event[4] >= event[5]:
+            return ("unsupported",)
         return ("create_event", "event", event[2], "private" if event[1].casefold() == "privaten" else "shared",
                 event[3].casefold(), event[4], event[5])
     add = re.fullmatch(r"(private|gemeinsame) (aufgabe|einkauf) anlegen (.+)", command, re.IGNORECASE)
@@ -684,61 +1047,56 @@ def native_full_query(text, *, allow_natural=True):
 
 def _voice_title(title):
     title = _text(title).strip()
-    if not title or re.search(r"\b(?:nicht|alle|alles|oder|und|danach|anschließend)\b", title, re.IGNORECASE):
-        raise ValueError("ambiguous title")
+    if (not title
+            or _NEGATION_RE.search(title)
+            or re.search(r"\b(?:alle|alles|oder|und|sowie|außerdem|danach|anschließend)\b", title, re.IGNORECASE)):
+        raise AmbiguousFamilyCommand("Bitte nenne genau einen eindeutigen Eintrag ohne Verneinung.")
     return title
 
 
-_WEEKDAYS = {
-    "montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3,
-    "freitag": 4, "samstag": 5, "sonnabend": 5, "sonntag": 6,
-}
-
-
-def _natural_event_query(phrase):
-    """Parse everyday German event requests and ask targeted clarifications if incomplete."""
-    if not re.search(r"\btermin\b", phrase, re.IGNORECASE):
+def _natural_event_query(raw_phrase, phrase, *, today=None):
+    """Parse unambiguous imperative German event requests; ask bound clarifications when incomplete."""
+    if not re.search(r"\b(?:familien)?termin\b", phrase, re.IGNORECASE):
         return None
-    if not re.search(r"\b(leg(?:e)?|trag(?:e)?|erstell(?:e)?|anlegen|eintragen)\b", phrase, re.IGNORECASE):
+    if not re.search(r"\b(?:leg(?:e)?|trag(?:e)?|erstell(?:e)?|anlegen|eintragen)\b", phrase, re.IGNORECASE):
         return None
-    if re.search(r"\b(lösch|entfern|absag|änder|verschieb)\w*\b", phrase, re.IGNORECASE):
+    if re.search(r"\b(?:lösch|entfern|absag|änder|verschieb)\w*\b", phrase, re.IGNORECASE):
         return None
-    vis = "private" if re.search(r"\bprivat(?:en|er|e)?\b", phrase, re.IGNORECASE) else "shared"
-    day_re = re.compile(
-        r"\b(heute|morgen|übermorgen|\d{4}-\d{2}-\d{2}|" + "|".join(_WEEKDAYS) + r")\b",
-        re.IGNORECASE,
-    )
-    day_m = day_re.search(phrase)
-    range_m = re.search(r"\b(?:von\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr\s*)?bis\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr)?\b", phrase, re.IGNORECASE)
-    single_m = None if range_m else re.search(r"\b(?:um|ab)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr)?\b", phrase, re.IGNORECASE)
-    start_t = end_t = None
-    time_span = None
-    if range_m:
-        h1, m1, h2, m2 = int(range_m[1]), int(range_m[2] or 0), int(range_m[3]), int(range_m[4] or 0)
-        if 0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59:
-            start_t, end_t, time_span = f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}", range_m.span()
-    elif single_m:
-        h1, m1 = int(single_m[1]), int(single_m[2] or 0)
-        if 0 <= h1 <= 23 and 0 <= m1 <= 59:
-            start_t, time_span = f"{h1:02d}:{m1:02d}", single_m.span()
-    all_day = bool(re.search(r"\b(ganztägig|ganztags)\b", phrase, re.IGNORECASE))
-    rem = phrase
-    for sp in sorted([s for s in (day_m.span() if day_m else None, time_span) if s], reverse=True):
-        rem = rem[:sp[0]] + " " + rem[sp[1]:]
-    rem = re.sub(
-        r"\b(bitte|leg(?:e)?|trag(?:e)?|erstell(?:e)?|ein(?:en)?|privat(?:en|er|e)?|"
-        r"gemeinsam(?:en|er|e)?|termin|anlegen|eintragen|an|am|ein|ganztägig|ganztags)\b",
-        " ", rem, flags=re.IGNORECASE,
-    )
-    title = " ".join(rem.split()).strip(" :,-.?!")
-    if day_m is None:
-        return ("clarify", "Für welches Datum soll ich den Termin anlegen?")
-    if not title:
-        when = day_m[1] + (f" um {start_t} Uhr" if start_t else "")
-        return ("clarify", f"Wie soll der Termin am {when} heißen?")
-    if start_t is None and not all_day:
-        return ("clarify", f"Um welche Uhrzeit beginnt „{title}“ am {day_m[1]} (oder ganztägig)?")
-    return ("create_event", "event", title, vis, day_m[1].casefold(), start_t, end_t)
+    has_colon = ":" in raw_phrase
+    guard = _check_natural_guards(raw_phrase, raw_phrase.split(":", 1)[0] if has_colon else raw_phrase)
+    if guard is not None:
+        return guard
+    ref_day = today or datetime.now(ZONE).date()
+    vis = _explicit_visibility(phrase)
+    day_iso, day_span, day_q = _resolve_natural_date(phrase, ref_day)
+    without_day = _strip_spans(phrase, [day_span])
+    all_day_m = _ALL_DAY_RE.search(without_day)
+    without_day_all = _strip_spans(without_day, [all_day_m.span() if all_day_m else None])
+    start_t, end_t, time_span, time_err = _resolve_natural_times(without_day_all)
+    rem = _strip_spans(without_day_all, [time_span])
+    title = _clean_natural_event_title(rem)
+    if title and (_NEGATION_RE.search(title) or _MULTI_CMD_RE.search(title)):
+        return ("clarify", "Bitte nenne genau einen eindeutigen Termin ohne Verneinung.")
+    draft = {
+        "kind": "event",
+        "title": title,
+        "visibility": vis,
+        "day": day_iso,
+        "start_time": start_t,
+        "end_time": end_t,
+        "all_day": bool(all_day_m),
+        "day_prompt": day_q,
+        "time_prompt": time_err,
+        "operation_id": str(uuid4()),
+    }
+    if time_err:
+        return ("clarify", time_err, draft)
+    if day_q:
+        return ("clarify", day_q, draft)
+    missing, prompt = _draft_missing_prompt(draft)
+    if missing:
+        return ("clarify", prompt, draft)
+    return ("create_event", "event", title, vis, day_iso, start_t, end_t)
 
 
 def _voice_day(value):
@@ -751,7 +1109,7 @@ def _voice_day(value):
         return (today + timedelta(days=2)).isoformat()
     if value in _WEEKDAYS:
         delta = (_WEEKDAYS[value] - today.weekday()) % 7
-        return (today + timedelta(days=delta)).isoformat()
+        return (today + timedelta(days=delta or 7)).isoformat()
     return _date(value).isoformat()
 
 
@@ -882,7 +1240,12 @@ async def full_voice(execute, command):
             segments.append(label + ": " + ("; ".join(names) if names else "keine Einträge") + suffix)
         return ". ".join(segments)[:1600]
     title = _voice_title(command[2])
-    op = str(uuid4())
+    bound_op = None
+    if action == "create" and len(command) > 4:
+        bound_op = _uuid_text(command[4])
+    elif action == "create_event" and len(command) > 7:
+        bound_op = _uuid_text(command[7])
+    op = bound_op or str(uuid4())
     if action in ("create", "create_event"):
         fields = {"title": title}
         if action == "create_event":

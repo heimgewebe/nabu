@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from .conversation_memory import ConversationMemory, MAX_TEXT, MAX_MEMORY_TOPIC
 from .family_read import (FAMILY_READ, FAMILY_ENGINE, FAMILY_ASSIST, FAMILY_FULL_ENGINE,
+                          AmbiguousFamilyCommand, FamilyClarificationStore,
                           native_family_query, native_full_query, full_voice, speech as family_speech)
 
 _LOGGER = logging.getLogger(__name__)
@@ -505,6 +506,8 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
 
+    family_clarifications = FamilyClarificationStore()
+
     @wraps(original)
     async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
         host = self.host
@@ -516,8 +519,17 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         natural_full = (full is not None and full[0].permits_full(host.context.user_id, host.pipeline.id)
                         and host.pipeline.conversation_engine == LOCAL_MEMORY_AGENT
                         and getattr(host.pipeline, "stt_engine", None) in (None, LOCAL_MEMORY_STT))
-        full_query = (native_full_query(intent_input, allow_natural=natural_full)
-                      if family is not None else None)
+        followup_query = (
+            family_clarifications.consume(
+                owner=host.context.user_id, pipeline=host.pipeline.id,
+                conversation_id=conversation_id, text=intent_input,
+            )
+            if family is not None and natural_full else None
+        )
+        full_query = followup_query or (
+            native_full_query(intent_input, allow_natural=natural_full)
+            if family is not None else None
+        )
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
         forget_topic = (_native_forget_topic(intent_input)
                         if policy is not None and policy.semantic_memory and forget_named is not None
@@ -533,6 +545,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                   "Das persönliche Gedächtnis ist in dieser Assist-Sitzung nicht verfügbar."
                   if forget_topic is not None else
                   "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
+        continue_conversation = False
         family_route = family_query is not None or full_query is not None
         active_policy = family[0] if family_route else policy
         tts_engines = active_policy.tts_engines if family_route else policy.briefing_tts_engines
@@ -562,6 +575,13 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                             async def execute(data):
                                 return await full[1](owner, data)
                             speech = await full_voice(execute, full_query)
+                            if full_query[0] == "clarify":
+                                if len(full_query) > 2 and isinstance(full_query[2], dict):
+                                    family_clarifications.bind(
+                                        owner=owner, pipeline=host.pipeline.id,
+                                        conversation_id=conversation_id, draft=full_query[2],
+                                    )
+                                    continue_conversation = True
                         elif family_query is not None:
                             speech = family_speech(await family[1](owner, *family_query))
                         elif forget_topic is not None:
@@ -580,6 +600,8 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                         else:
                             result = await build_briefing(owner, {"days": days})
                             speech = result["speech"]
+            except AmbiguousFamilyCommand as err:
+                speech = str(err)
             except Exception:
                 # Do not log history, session identifiers or raw exception details.
                 _LOGGER.warning("NABU: private direct retrieval unavailable")
@@ -601,7 +623,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
             "processed_locally": True, "intent_output": result.as_dict(),
         }))
-        return speech, False
+        return speech, continue_conversation
 
     recognize_intent._nabu_private_recall = True
     recognize_intent._nabu_recall_hass = hass

@@ -78,6 +78,8 @@ class RequestTest(unittest.TestCase):
                 self.assertEqual(family.full_request(data)[0], "GET")
 
     def test_ambiguous_series_and_natural_scope(self):
+        from datetime import date
+        today = date(2026, 12, 31)  # Thursday -> Friday is 2027-01-01
         self.assertEqual(("unsupported",), family.native_full_query(
             "Familiengewebe Terminserie Werkstatt ab 2026-12-13 löschen"))
         self.assertEqual(("unsupported",), family.native_full_query(
@@ -85,18 +87,55 @@ class RequestTest(unittest.TestCase):
         self.assertIsNone(family.native_full_query("Welche Aufgaben habe ich?", allow_natural=False))
         self.assertEqual(("search", "task"), family.native_full_query("Welche Aufgaben habe ich?"))
         self.assertEqual(("create", "shopping", "Milch", "shared"),
-                         family.native_full_query("Setz Milch auf die Einkaufsliste"))
-        self.assertEqual(("create", "task", "Fahrrad prüfen", "shared"),
-                         family.native_full_query("Leg eine Aufgabe an: Fahrrad prüfen"))
-        self.assertEqual(("create_event", "event", "Arzt", "shared", "freitag", "17:00", None),
-                         family.native_full_query("Leg Freitag um 17 Uhr einen Termin Arzt an"))
-        clarify_title = family.native_full_query("Leg Freitag um 17 Uhr einen Termin an")
+                         family.native_full_query("Setz Milch auf die Einkaufsliste", today=today))
+        self.assertEqual(("create", "task", "Geschenk für Oma", "shared"),
+                         family.native_full_query("Leg eine gemeinsame Aufgabe an: Geschenk für Oma", today=today))
+        self.assertEqual(("create", "task", "Straße fegen", "private"),
+                         family.native_full_query("Leg eine private Aufgabe an: Straße fegen", today=today))
+        self.assertEqual(("create_event", "event", "Arzt", "shared", "2027-01-01", "17:00", None),
+                         family.native_full_query("Leg Freitag um 17 Uhr einen gemeinsamen Termin Arzt an", today=today))
+        self.assertEqual(("create_event", "event", "Zahnarzt", "private", "2027-01-05", "09:30", None),
+                         family.native_full_query("Leg am 5.1. um 9:30 Uhr einen privaten Termin Zahnarzt an", today=today))
+        # No inferred visibility on natural event/task creation (M13):
+        vis_clarify = family.native_full_query("Leg morgen um 9 Uhr einen Termin Frauenarzt an", today=today)
+        self.assertEqual(vis_clarify[0], "clarify")
+        self.assertIn("privat oder gemeinsam", vis_clarify[1])
+        clarify_title = family.native_full_query("Leg Freitag um 17 Uhr einen gemeinsamen Termin an", today=today)
         self.assertEqual(clarify_title[0], "clarify")
         self.assertIn("heißen", clarify_title[1])
-        clarify_time = family.native_full_query("Leg Freitag einen Termin Arzt an")
+        clarify_time = family.native_full_query("Leg Freitag einen gemeinsamen Termin Arzt an", today=today)
         self.assertEqual(clarify_time[0], "clarify")
         self.assertIn("Uhrzeit", clarify_time[1])
+        # Invalid time range (18 bis 17 Uhr) rejected with clarification (M14):
+        bad_time = family.native_full_query("Leg morgen von 18 bis 17 Uhr einen gemeinsamen Termin Arzt an", today=today)
+        self.assertEqual(bad_time[0], "clarify")
+        self.assertIn("Endzeit", bad_time[1])
+        # Ambiguous relative weekday ("nächsten Freitag") asks concrete dates without leaking "nächsten" into title:
+        amb_wd = family.native_full_query("Leg nächsten Freitag um 17 Uhr einen gemeinsamen Termin Arzt an", today=today)
+        self.assertEqual(amb_wd[0], "clarify")
+        self.assertEqual(amb_wd[2]["title"], "Arzt")
+        self.assertIn("01.01.2027", amb_wd[1])
+        self.assertIn("08.01.2027", amb_wd[1])
         self.assertIsNone(family.native_full_query("Setz Milch auf die Einkaufsliste", allow_natural=False))
+
+    def test_negations_questions_and_multi_commands_never_open_write(self):
+        from datetime import date
+        today = date(2026, 12, 31)
+        # Questions / how-to return None or clarify, NEVER create/create_event:
+        self.assertIsNone(family.native_full_query(
+            "Wie kann ich morgen um 17 Uhr einen Termin Arzt anlegen?", today=today))
+        for phrase in (
+            "Soll ich morgen um 9 Uhr einen Termin Arzt anlegen?",
+            "Leg morgen um 17 Uhr keinen Termin Arzt an",
+            "Leg keinen Termin morgen um 9 Uhr Arzt an",
+            "Bitte trag morgen um 17 Uhr nicht den Termin Arzt ein",
+            "Leg morgen um 17 Uhr einen Termin Arzt an und setz Milch auf die Einkaufsliste",
+            "Leg keine Aufgabe an: Steuer",
+        ):
+            with self.subTest(phrase=phrase):
+                res = family.native_full_query(phrase, today=today)
+                self.assertIsNotNone(res)
+                self.assertEqual(res[0], "clarify", (phrase, res))
 
     def test_strict_envelope(self):
         good = mutation(done=True)
@@ -458,3 +497,78 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("ordinary", False), await invoke(pipeline="other", phrase=ordinary))
         self.assertEqual(delegated, [ordinary, ordinary])
         self.assertEqual(operation.await_count, 1)
+
+        # Negative regressions on the full Assist pipeline route: ZERO additional POSTs!
+        before_count = operation.await_count
+        for blocked in (
+            "Leg morgen um 17 Uhr keinen Termin Arzt an",
+            "Bitte trag morgen um 17 Uhr nicht den Termin Arzt ein",
+            "Soll ich morgen um 9 Uhr einen Termin Arzt anlegen?",
+            "Setz Milch nicht auf die Einkaufsliste",
+            "Setze Milch und Brot auf unsere Einkaufsliste",
+            "Leg morgen um 17 Uhr einen Termin Arzt an und setz Milch auf die Einkaufsliste",
+        ):
+            with self.subTest(blocked=blocked):
+                speech, _ = await invoke(phrase=blocked)
+                self.assertNotIn("bestätigt", speech)
+                self.assertNotIn("nicht verfügbar", speech)
+        # How-to question delegates to ordinary conversation agent without family POST:
+        self.assertEqual(("ordinary", False), await invoke(
+            phrase="Wie kann ich morgen um 17 Uhr einen Termin Arzt anlegen?"))
+        self.assertEqual(operation.await_count, before_count)
+
+        # Bound multi-turn clarification on the Assist pipeline:
+        # "Zahnarzt irgendwann" -> asks for date; "Milch" in between writes nothing;
+        # foreign user/session cannot hijack; "am 2026-01-06 von 10:00 bis 11:00" creates 1 event!
+        s1, cont1 = await invoke(phrase="Leg einen privaten Termin Zahnarzt irgendwann an")
+        self.assertTrue(cont1)
+        self.assertIn("Datum", s1)
+        self.assertEqual(operation.await_count, before_count)
+
+        # Unrelated utterance "Milch" does NOT fill the date slot and executes zero writes:
+        self.assertEqual(("ordinary", False), await invoke(phrase="Milch"))
+        self.assertEqual(operation.await_count, before_count)
+
+        # Another owner cannot fill Alice's pending draft:
+        self.assertEqual(("ordinary", False), await invoke(
+            owner="bob", phrase="am 2026-01-06 von 10:00 bis 11:00"))
+        self.assertEqual(operation.await_count, before_count)
+
+        # Exact missing date+time on Alice's bound session executes exactly ONE create POST:
+        s_done, cont_done = await invoke(phrase="am 2026-01-06 von 10:00 bis 11:00")
+        self.assertFalse(cont_done)
+        self.assertEqual("Familiengewebe hat die Änderung bestätigt.", s_done)
+        self.assertEqual(operation.await_count, before_count + 1)
+        self.assertEqual(operation.await_args.args[0], "alice")
+        created_payload = operation.await_args.args[1]
+        self.assertEqual(created_payload["kind"], "event")
+        self.assertEqual(created_payload["visibility"], "private")
+        self.assertEqual(created_payload["fields"], {
+            "title": "Zahnarzt", "start": "2026-01-06",
+            "start_time": "10:00", "end_time": "11:00", "zone": "Europe/Berlin",
+        })
+
+    def test_bound_clarification_store_ttl_title_and_visibility(self):
+        from datetime import date
+        today = date(2026, 12, 31)
+        store = family.FamilyClarificationStore()
+        # Missing title -> reply "Zahnarzt" fills title; missing visibility -> reply "privat" completes!
+        q1 = family.native_full_query("Leg morgen um 10 Uhr einen Termin an", today=today)
+        self.assertEqual(q1[0], "clarify")
+        bound_op = q1[2]["operation_id"]
+        store.bind(owner="alice", pipeline="local", conversation_id="conv1", draft=q1[2], now_mono=100.0)
+        q2 = store.consume(owner="alice", pipeline="local", conversation_id="conv1",
+                           text="Frauenarzt", today=today, now_mono=110.0)
+        self.assertEqual(q2[0], "clarify")
+        self.assertIn("privat oder gemeinsam", q2[1])
+        # Wrong conversation_id cannot consume:
+        self.assertIsNone(store.consume(owner="alice", pipeline="local", conversation_id="conv2",
+                                        text="privat", today=today, now_mono=115.0))
+        q3 = store.consume(owner="alice", pipeline="local", conversation_id="conv1",
+                           text="privat", today=today, now_mono=115.0)
+        self.assertEqual(q3, ("create_event", "event", "Frauenarzt", "private", "2027-01-01", "10:00", None, bound_op))
+
+        # Expiry after 60s drops draft cleanly:
+        store.bind(owner="alice", pipeline="local", conversation_id="conv_exp", draft=q1[2], now_mono=200.0)
+        self.assertIsNone(store.consume(owner="alice", pipeline="local", conversation_id="conv_exp",
+                                        text="Zahnarzt", today=today, now_mono=261.0))
