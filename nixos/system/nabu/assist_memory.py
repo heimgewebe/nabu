@@ -19,8 +19,9 @@ from zoneinfo import ZoneInfo
 
 from .conversation_memory import ConversationMemory, MAX_TEXT, MAX_MEMORY_TOPIC
 from .family_read import (FAMILY_READ, FAMILY_ENGINE, FAMILY_ASSIST, FAMILY_FULL_ENGINE,
-                          AmbiguousFamilyCommand, FamilyClarificationStore,
-                          native_family_query, native_full_query, full_voice, speech as family_speech)
+                          FAMILY_MODEL_CONTEXT, AmbiguousFamilyCommand, FamilyConfirmationStore,
+                          execute_confirmed_family_proposal, native_family_query, native_full_query,
+                          full_voice, speech as family_speech)
 
 _LOGGER = logging.getLogger(__name__)
 SUPPORTED_HA_VERSION = "2026.12.2"
@@ -506,7 +507,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
 
-    family_clarifications = FamilyClarificationStore()
+    family_confirmations = FamilyConfirmationStore()
 
     @wraps(original)
     async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
@@ -514,29 +515,78 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         family = getattr(hass, "data", {}).get(FAMILY_READ)
         family_query = native_family_query(intent_input) if family is not None else None
         full = getattr(hass, "data", {}).get(FAMILY_ASSIST)
-        # Explicit family commands fail closed. Ordinary language is claimed
-        # only for an account and local pipeline configured for full assistance.
-        natural_full = (full is not None and full[0].permits_full(host.context.user_id, host.pipeline.id)
+        # The local model interprets unconstrained speech. Only the exact
+        # authenticated personal Assist pipeline can expose family proposal tools.
+        owner = host.context.user_id
+        natural_full = (full is not None and full[0].permits_full(owner, host.pipeline.id)
                         and host.pipeline.conversation_engine == LOCAL_MEMORY_AGENT
                         and getattr(host.pipeline, "stt_engine", None) in (None, LOCAL_MEMORY_STT))
+        personal_family = False
+        if (natural_full and host.hass is hass and host.satellite_id is None and current_chat_log.get() is None
+                and (host.end_stage == "intent" or
+                     (host.end_stage == "tts" and host.pipeline.tts_engine in full[0].tts_engines))):
+            try:
+                if host.device_id is not None:
+                    from homeassistant.helpers import entity_registry as er
+                    if any(e.entity_id.startswith("assist_satellite.")
+                           for e in er.async_entries_for_device(er.async_get(hass), host.device_id)):
+                        raise ValueError("shared satellite")
+                with async_get_chat_session(hass, conversation_id, context=host.context) as session:
+                    personal_family = session.user_id == owner and session.conversation_id == conversation_id
+            except Exception:
+                personal_family = False
+
+        # Exact confirmation is a separate user utterance, not an LLM tool.
         followup_query = (
-            family_clarifications.consume(
-                owner=host.context.user_id, pipeline=host.pipeline.id,
+            family_confirmations.confirm_operation(
+                owner=owner, pipeline=host.pipeline.id,
                 conversation_id=conversation_id, text=intent_input,
             )
-            if family is not None and natural_full else None
+            if personal_family else None
         )
         full_query = followup_query or (
-            native_full_query(intent_input, allow_natural=natural_full)
-            if family is not None else None
+            native_full_query(intent_input) if family is not None else None
         )
+        if personal_family and full_query == ("unsupported",):
+            full_query = None  # valid local model may interpret this free utterance
+        if personal_family and family_query is not None and not family[0].permits(owner, host.pipeline.id):
+            family_query = None
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
         forget_topic = (_native_forget_topic(intent_input)
                         if policy is not None and policy.semantic_memory and forget_named is not None
                         else None)
         if host.hass is not hass or (days is None and family_query is None and full_query is None and forget_topic is None):
-            return await original(self, intent_input, conversation_id,
-                                  conversation_extra_system_prompt)
+            if not personal_family:
+                return await original(self, intent_input, conversation_id,
+                                      conversation_extra_system_prompt)
+            async def execute_model_proposal(data):
+                return await full[1](owner, data)
+            access = {
+                "hass": hass, "owner": owner, "pipeline": host.pipeline.id,
+                "conversation_id": conversation_id, "execute": execute_model_proposal,
+                "reference_day": datetime.now(ZoneInfo("Europe/Berlin")).date(),
+            }
+            token = FAMILY_MODEL_CONTEXT.set(access)
+            try:
+                result = await original(self, intent_input, conversation_id,
+                                        conversation_extra_system_prompt)
+                prepared = access.get("prepared")
+                if not prepared:
+                    return result
+                # For TTS the existing pipeline consumes the returned speech.
+                # A text-only result must already carry the exact preview before
+                # admission, since the model's emitted event may be visible.
+                if (host.end_stage == "intent" and
+                        (not isinstance(result, tuple) or not result or result[0] != prepared["speech"])):
+                    return "Der Vorschlag wurde nicht eindeutig dargestellt. Bitte erneut versuchen.", False
+                family_confirmations.bind_operation(
+                    owner=owner, pipeline=host.pipeline.id,
+                    conversation_id=conversation_id, payload=prepared["payload"],
+                    summary=prepared["summary"],
+                )
+                return prepared["speech"], True
+            finally:
+                FAMILY_MODEL_CONTEXT.reset(token)
 
         # A recognized private command never falls through to the model,
         # including a denied or unsuccessful deletion.
@@ -574,14 +624,22 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                         if full_query is not None:
                             async def execute(data):
                                 return await full[1](owner, data)
-                            speech = await full_voice(execute, full_query)
-                            if full_query[0] == "clarify":
-                                if len(full_query) > 2 and isinstance(full_query[2], dict):
-                                    family_clarifications.bind(
+                            if full_query[0] == "confirmed_operation":
+                                speech = await execute_confirmed_family_proposal(execute, full_query[1])
+                            elif full_query[0] == "cancelled":
+                                speech = "Alles klar, nichts geändert."
+                            else:
+                                prepared = await full_voice(execute, full_query)
+                                if isinstance(prepared, dict):
+                                    family_confirmations.bind_operation(
                                         owner=owner, pipeline=host.pipeline.id,
-                                        conversation_id=conversation_id, draft=full_query[2],
+                                        conversation_id=conversation_id, payload=prepared["payload"],
+                                        summary=prepared["summary"],
                                     )
+                                    speech = prepared["speech"]
                                     continue_conversation = True
+                                else:
+                                    speech = prepared
                         elif family_query is not None:
                             speech = family_speech(await family[1](owner, *family_query))
                         elif forget_topic is not None:

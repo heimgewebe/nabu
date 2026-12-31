@@ -378,6 +378,44 @@ async def main():
                     assert "nabu_web__family_assist" not in available(own)
                     await assert_unchanged(row)
                 print("PASS authenticated HA full service, revision-bound write, foreign denial and no recapture", flush=True)
+                from custom_components.nabu_web.llm import FamilyProposal
+                assert FamilyProposal.name not in available(own)
+                proposed = {"intent": "create", "kind": "shopping", "title": "Synthetic milk"}
+                async def preview_only(request):
+                    assert request["action"] == "proposal"
+                    assert request["proposal"] == {**proposed, "reply": ""}
+                    return {"write_authorized": False, "proposal": {
+                        "mode": "action", "kind": "shopping", "action": "create",
+                        "needs_confirmation": True, "fields": {"title": "Synthetic milk"},
+                        "visibility": "shared", "summary": "Synthetic milk hinzufügen"}}
+                execute = AsyncMock(side_effect=preview_only)
+                family_ctx = {"hass": hass, "owner": a.id, "execute": execute}
+                family_token = family_read.FAMILY_MODEL_CONTEXT.set(family_ctx)
+                log_token = current_chat_log.set(ChatLog(hass, "synthetic-family-proposal"))
+                try:
+                    assert FamilyProposal.name in available(own)
+                    assert FamilyProposal.name not in available(foreign)
+                    assert FamilyProposal.name not in available(context(a.id, platform="openai_conversation"))
+                    family_tool = next(t for t in async_get_tools(hass, own, LLM_API_ASSIST).tools
+                                       if t.name == FamilyProposal.name)
+                    for ctx, external in ((foreign, False), (own, True)):
+                        denied = await family_tool.async_call(hass, ToolInput(
+                            tool_name=FamilyProposal.name, tool_args=proposed, external=external), ctx)
+                        assert denied.error
+                    response = await family_tool.async_call(hass, ToolInput(
+                        tool_name=FamilyProposal.name, tool_args=proposed), own)
+                    assert not response.error and response.data["änderung_ausgeführt"] is False
+                    assert family_ctx["prepared"]["payload"]["fields"] == {"title": "Synthetic milk"}
+                    assert family_ctx["prepared"]["payload"]["action"] == "create"
+                    assert not nabu_llm._admit_tool_context(hass, memory=False)
+                    assert not nabu_llm._admit_tool_context(hass, memory=True)
+                    again = await family_tool.async_call(hass, ToolInput(
+                        tool_name=FamilyProposal.name, tool_args=proposed), own)
+                    assert again.error and execute.await_count == 1
+                finally:
+                    current_chat_log.reset(log_token)
+                    family_read.FAMILY_MODEL_CONTEXT.reset(family_token)
+                print("PASS real HA private FamilyProposal tool, preview only, external/foreign/duplicate denial", flush=True)
                 assert await personal() == []
                 args = dict(topic='Lernen', value='Bilder helfen.', kind='preference')
                 assert (await memory('remember', **args))['saved'] is True
