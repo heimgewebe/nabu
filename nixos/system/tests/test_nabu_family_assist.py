@@ -131,6 +131,10 @@ class RequestTest(unittest.TestCase):
             "Bitte trag morgen um 17 Uhr nicht den Termin Arzt ein",
             "Leg morgen um 17 Uhr einen Termin Arzt an und setz Milch auf die Einkaufsliste",
             "Leg keine Aufgabe an: Steuer",
+            # Clock colons are not label colons: negations after "9:30" still block.
+            "Leg morgen um 9:30 Uhr keinen Termin Arzt an",
+            "Leg um 9:30 Uhr morgen keinen privaten Termin Arzt an",
+            "Leg am 5.1. um 9:30 Uhr einen gemeinsamen Termin Arzt an und setz Milch auf die Einkaufsliste",
         ):
             with self.subTest(phrase=phrase):
                 res = family.native_full_query(phrase, today=today)

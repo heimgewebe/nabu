@@ -910,6 +910,18 @@ class FamilyClarificationStore:
         return _draft_to_command(draft)
 
 
+# A label colon ("Aufgabe: …") separates command and literal payload; a clock
+# colon ("9:30") between two digits never does.
+_LABEL_COLON_RE = re.compile(r"(?<!\d):|:(?!\d)")
+
+
+def _split_label(raw_phrase):
+    m = _LABEL_COLON_RE.search(raw_phrase)
+    if not m:
+        return raw_phrase, "", False
+    return raw_phrase[:m.start()], raw_phrase[m.end():], True
+
+
 def _check_natural_guards(raw_phrase, check_segment):
     if _QUESTION_START_RE.search(raw_phrase):
         return ("ignore",)
@@ -964,8 +976,7 @@ def native_full_query(text, *, allow_natural=True, today=None):
             phrase, re.IGNORECASE,
         )
         if natural_task:
-            has_colon = ":" in raw_phrase
-            prefix_part = raw_phrase.split(":", 1)[0] if has_colon else raw_phrase
+            prefix_part, _after, has_colon = _split_label(raw_phrase)
             body_part = (natural_task[3] if natural_task[3] is not None else (natural_task[4] or "")).strip()
             guard = _check_natural_guards(raw_phrase, prefix_part if has_colon else raw_phrase)
             if guard is not None:
@@ -1062,8 +1073,7 @@ def _natural_event_query(raw_phrase, phrase, *, today=None):
         return None
     if re.search(r"\b(?:lösch|entfern|absag|änder|verschieb)\w*\b", phrase, re.IGNORECASE):
         return None
-    has_colon = ":" in raw_phrase
-    guard = _check_natural_guards(raw_phrase, raw_phrase.split(":", 1)[0] if has_colon else raw_phrase)
+    guard = _check_natural_guards(raw_phrase, _split_label(raw_phrase)[0])
     if guard is not None:
         return guard
     ref_day = today or datetime.now(ZONE).date()
