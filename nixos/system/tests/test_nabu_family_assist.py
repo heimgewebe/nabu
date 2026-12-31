@@ -84,6 +84,19 @@ class RequestTest(unittest.TestCase):
             "Familiengewebe Terminserie Werkstatt ab 2026-12-13 ändern Wiederholung wöchentlich Anzahl 4"))
         self.assertIsNone(family.native_full_query("Welche Aufgaben habe ich?", allow_natural=False))
         self.assertEqual(("search", "task"), family.native_full_query("Welche Aufgaben habe ich?"))
+        self.assertEqual(("create", "shopping", "Milch", "shared"),
+                         family.native_full_query("Setz Milch auf die Einkaufsliste"))
+        self.assertEqual(("create", "task", "Fahrrad prüfen", "shared"),
+                         family.native_full_query("Leg eine Aufgabe an: Fahrrad prüfen"))
+        self.assertEqual(("create_event", "event", "Arzt", "shared", "freitag", "17:00", None),
+                         family.native_full_query("Leg Freitag um 17 Uhr einen Termin Arzt an"))
+        clarify_title = family.native_full_query("Leg Freitag um 17 Uhr einen Termin an")
+        self.assertEqual(clarify_title[0], "clarify")
+        self.assertIn("heißen", clarify_title[1])
+        clarify_time = family.native_full_query("Leg Freitag einen Termin Arzt an")
+        self.assertEqual(clarify_time[0], "clarify")
+        self.assertIn("Uhrzeit", clarify_time[1])
+        self.assertIsNone(family.native_full_query("Setz Milch auf die Einkaufsliste", allow_natural=False))
 
     def test_strict_envelope(self):
         good = mutation(done=True)

@@ -594,9 +594,26 @@ def native_full_query(text, *, allow_natural=True):
     lower = phrase.casefold()
     if len(phrase) > 400:
         return ("unsupported",) if lower.startswith("familiengewebe ") else None
-    shared_add = re.fullmatch(r"(?:bitte )?setze (.+?) auf unsere einkaufsliste", phrase, re.IGNORECASE)
+    shared_add = re.fullmatch(
+        r"(?:bitte )?(?:setz(?:e)?|pack(?:e)?|schreib(?:e)?) (.+?) auf (?:unsere|die) (?:familien)?einkaufsliste",
+        phrase, re.IGNORECASE,
+    )
     if allow_natural and shared_add:
         return ("create", "shopping", shared_add.group(1), "shared")
+    if allow_natural and not lower.startswith("familiengewebe "):
+        natural_task = re.fullmatch(
+            r"(?:bitte )?(?:leg(?:e)?|erstell(?:e)?) (?:eine )?(?:(private|gemeinsame) )?aufgabe(?: an)?\s*[: ]*(.*)",
+            phrase, re.IGNORECASE,
+        )
+        if natural_task:
+            vis = "private" if (natural_task[1] or "").casefold() == "private" else "shared"
+            title = re.sub(r"\s+an$", "", (natural_task[2] or "").strip(), flags=re.IGNORECASE).strip()
+            if not title:
+                return ("clarify", "Wie soll die neue Aufgabe heißen?")
+            return ("create", "task", title, vis)
+        natural_event = _natural_event_query(phrase)
+        if natural_event is not None:
+            return natural_event
     natural_reads = {
         "was steht heute in meinem kalender": ("search", "event", "heute"),
         "was steht morgen in meinem kalender": ("search", "event", "morgen"),
@@ -672,12 +689,69 @@ def _voice_title(title):
     return title
 
 
+_WEEKDAYS = {
+    "montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3,
+    "freitag": 4, "samstag": 5, "sonnabend": 5, "sonntag": 6,
+}
+
+
+def _natural_event_query(phrase):
+    """Parse everyday German event requests and ask targeted clarifications if incomplete."""
+    if not re.search(r"\btermin\b", phrase, re.IGNORECASE):
+        return None
+    if not re.search(r"\b(leg(?:e)?|trag(?:e)?|erstell(?:e)?|anlegen|eintragen)\b", phrase, re.IGNORECASE):
+        return None
+    if re.search(r"\b(lösch|entfern|absag|änder|verschieb)\w*\b", phrase, re.IGNORECASE):
+        return None
+    vis = "private" if re.search(r"\bprivat(?:en|er|e)?\b", phrase, re.IGNORECASE) else "shared"
+    day_re = re.compile(
+        r"\b(heute|morgen|übermorgen|\d{4}-\d{2}-\d{2}|" + "|".join(_WEEKDAYS) + r")\b",
+        re.IGNORECASE,
+    )
+    day_m = day_re.search(phrase)
+    range_m = re.search(r"\b(?:von\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr\s*)?bis\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr)?\b", phrase, re.IGNORECASE)
+    single_m = None if range_m else re.search(r"\b(?:um|ab)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:uhr)?\b", phrase, re.IGNORECASE)
+    start_t = end_t = None
+    time_span = None
+    if range_m:
+        h1, m1, h2, m2 = int(range_m[1]), int(range_m[2] or 0), int(range_m[3]), int(range_m[4] or 0)
+        if 0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59:
+            start_t, end_t, time_span = f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}", range_m.span()
+    elif single_m:
+        h1, m1 = int(single_m[1]), int(single_m[2] or 0)
+        if 0 <= h1 <= 23 and 0 <= m1 <= 59:
+            start_t, time_span = f"{h1:02d}:{m1:02d}", single_m.span()
+    all_day = bool(re.search(r"\b(ganztägig|ganztags)\b", phrase, re.IGNORECASE))
+    rem = phrase
+    for sp in sorted([s for s in (day_m.span() if day_m else None, time_span) if s], reverse=True):
+        rem = rem[:sp[0]] + " " + rem[sp[1]:]
+    rem = re.sub(
+        r"\b(bitte|leg(?:e)?|trag(?:e)?|erstell(?:e)?|ein(?:en)?|privat(?:en|er|e)?|"
+        r"gemeinsam(?:en|er|e)?|termin|anlegen|eintragen|an|am|ein|ganztägig|ganztags)\b",
+        " ", rem, flags=re.IGNORECASE,
+    )
+    title = " ".join(rem.split()).strip(" :,-.?!")
+    if day_m is None:
+        return ("clarify", "Für welches Datum soll ich den Termin anlegen?")
+    if not title:
+        when = day_m[1] + (f" um {start_t} Uhr" if start_t else "")
+        return ("clarify", f"Wie soll der Termin am {when} heißen?")
+    if start_t is None and not all_day:
+        return ("clarify", f"Um welche Uhrzeit beginnt „{title}“ am {day_m[1]} (oder ganztägig)?")
+    return ("create_event", "event", title, vis, day_m[1].casefold(), start_t, end_t)
+
+
 def _voice_day(value):
     today = datetime.now(ZONE).date()
     if value == "heute":
         return today.isoformat()
     if value == "morgen":
         return (today + timedelta(days=1)).isoformat()
+    if value == "übermorgen":
+        return (today + timedelta(days=2)).isoformat()
+    if value in _WEEKDAYS:
+        delta = (_WEEKDAYS[value] - today.weekday()) % 7
+        return (today + timedelta(days=delta)).isoformat()
     return _date(value).isoformat()
 
 
@@ -764,6 +838,8 @@ async def full_voice(execute, command):
     action = command[0]
     if action == "unsupported":
         return "Diesen Familiengewebe-Befehl kann ich noch nicht eindeutig ausführen."
+    if action == "clarify":
+        return command[1]
     kind = command[1]
     if action in ("search", "day_plan"):
         query = {"kind": kind, "action": action}
@@ -812,7 +888,11 @@ async def full_voice(execute, command):
         if action == "create_event":
             fields["start"] = _voice_day(command[4])
             if command[5] is not None:
-                fields.update(start_time=command[5], end_time=command[6], zone="Europe/Berlin")
+                fields.update(start_time=command[5], zone="Europe/Berlin")
+                if command[6] is not None:
+                    fields["end_time"] = command[6]
+                else:
+                    fields["open_end"] = True
         data = {"action": "create", "kind": kind, "operation_id": op,
                 "fields": fields, "visibility": command[3]}
     elif kind == "event":
