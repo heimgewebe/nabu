@@ -208,8 +208,12 @@ Server wird nicht auf die frühere natürliche Schreibgrammatik zurückgefallen.
 Vorschlagsvertrag geprüft und tatsächlich serverseitig verfügbar sein; erst
 danach kann NABU PR #31 mit der freien Sprache aktiviert werden.
 
-Suchen bleiben reine Leseoperationen und berücksichtigen die ausgewählte
-Sichtbarkeit. Schreibvorschläge werden anhand des vorhandenen Mitglieder-
+Suchen bleiben reine Leseoperationen. Der private Sprachzugang nutzt ohne
+explizite Sichtbarkeitswahl nur die gemeinsamen Einträge; eigene private oder
+alle sichtbaren Einträge brauchen einen ausdrücklich gewählten Vorschlag.
+Eine angegebene Termindatumssuche ohne Zeitraum fragt genau einen Tag ab,
+nicht still eine Woche. Abweichende Serverprojektionen werden abgewiesen.
+Die Antwort kennzeichnet die tatsächlich verwendete Sichtbarkeit. Schreibvorschläge werden anhand des vorhandenen Mitglieder-
 Zugangs, eines eindeutigen Ziels, Revision und Operations-ID vorbereitet;
 erst nach **einem getrennten, exakt gesprochenen „bestätigen“** im selben Konto,
 derselben Pipeline und derselben Unterhaltung, innerhalb von 60 Sekunden, wird
@@ -242,6 +246,21 @@ abgewiesen; ausschließlich read-only Vorschau (Job `150adb9988e5`, Receipt
 `03c43b9924904399b55fef3eeb178314553e3233834f07013ba3225f75ac58b2`).
 Der echte TLS-Test auf dem Host bestand separat (Job `aef04d64baf6`,
 8 Tests, da das vorhandene HA-Docker-Image kein openssl enthält).
+
+Echter lokaler Modelltest mit dem vorhandenen NABU-Publikprompt und dem
+exakten AST-Schema des Familienwerkzeugs (Qwen-Digest
+`b6568abff17dd9045931cc29ca50fce45ab372ab55656961b0bd328b6068ba72`,
+`think=true`, 16384 Kontext): zunächst 9/10, da „gemeinsame Termine morgen“
+ohne Sichtbarkeit und Zeitraum vorgeschlagen wurden (Job `df67c8b149c8`).
+Nach der engeren Standardprojektion und Werkzeugbeschreibung bestanden
+12/12 effektive Fälle, einschließlich gemeinsamer, privater und gesamter Sicht,
+Datum, Erstellung und Nicht-Aufträgen (Job `e54b022549b1`, Receipt
+`4c11e595e13d0aebe6bc559304df9c01ec638e2ece1ad42a23a575cdcef9f40e`).
+Beim unvollständigen widersprüchlichen Sichtbarkeitswunsch wählte das Modell
+zunächst einen gemeinsamen Vorschlag; der Validator forderte fehlende Angaben
+an. Das ist keine Garantie für vollständige semantische Erkennung. Die Probe
+führt keine Werkzeuge aus, enthält keine privaten Daten und ersetzt nicht die
+persönliche Geräte-/TTS-Abnahme.
 
 Aktive Konfiguration, kontoübergreifende Negativtests am realen privaten
 Endpunkt sowie eine tatsächlich gehörte Sprachantwort und ein fachlicher

@@ -1029,6 +1029,34 @@ def _model_write_summary(payload, target=None):
     return summary + " " + verb
 
 
+def normalize_voice_proposal(candidate):
+    """Default voice reads to the narrower authorized projection.
+
+    The local model can explicitly request either private or all visible
+    entries. Omitted scope may never silently expose own private information.
+    A specified event date without a range means one day, not the next week.
+    This is structured contract normalization, not natural-language parsing.
+    """
+    if not isinstance(candidate, dict):
+        raise FamilyUnavailable()
+    result = dict(candidate)
+    intent = result.get("intent")
+    if intent in ("search", "day_plan"):
+        scope = result.get("visibility", "unspecified")
+        if scope in ("unspecified", "shared"):
+            result["visibility"] = "shared"
+        elif scope == "visible":
+            result["visibility"] = "unspecified"  # existing server visible contract
+        elif scope != "private":
+            raise FamilyUnavailable()
+    elif result.get("visibility") == "visible":
+        raise FamilyUnavailable()
+    if (intent in ("search", "remove") and result.get("kind") == "event"
+            and result.get("day") and "days" not in result):
+        result["days"] = 1
+    return result
+
+
 async def prepare_model_family_proposal(execute, candidate, *, today=None):
     """Ask the authoritative Familienweber to validate the local model proposal.
 
@@ -1036,6 +1064,7 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
     writes are only prepared and returned to the native confirmation owner.
     """
     day = today or datetime.now(ZONE).date()
+    candidate = normalize_voice_proposal(candidate)
     result = await execute({"action": "proposal", "schema_version": 1,
                             "reference_day": day.isoformat(), "proposal": candidate})
     if result.get("write_authorized") is not False or not isinstance(result.get("proposal"), dict):
@@ -1054,6 +1083,9 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
         raise FamilyUnavailable()
     read_scope = "shared" if scope == "shared" else "visible"
     if action in ("search", "day_plan"):
+        expected_scope = {"shared": "shared", "private": "private", "unspecified": "visible"}.get(candidate.get("visibility"))
+        if expected_scope != scope:
+            raise FamilyUnavailable()
         query = {"kind": kind, "action": action, "scope": read_scope}
         if kind == "event":
             if intent.get("day"):
@@ -1068,7 +1100,9 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
         if action == "search" and intent.get("query"):
             query["q"] = intent["query"]
         response = await execute(query)
-        return {"speech": _format_voice_read(response, kind, action, private_only=scope == "private")}
+        description = {"shared": "Gemeinsame Einträge", "private": "Eigene private Einträge",
+                       "visible": "Gemeinsame und eigene private Einträge"}[scope]
+        return {"speech": description + ". " + _format_voice_read(response, kind, action, private_only=scope == "private")}
     if intent.get("needs_confirmation") is not True:
         raise FamilyUnavailable()
     payload = {"kind": kind, "action": action, "operation_id": str(uuid4())}

@@ -213,6 +213,34 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared["payload"]["item_id"], ITEM)
         self.assertEqual(execute.await_count, 3)
 
+    async def test_model_read_defaults_to_shared_and_one_explicit_day(self):
+        day = "2027-01-02"
+        candidate = {"intent": "search", "kind": "event", "day": day, "reply": ""}
+        preview = {"write_authorized": False, "proposal": {
+            "mode": "action", "kind": "event", "action": "search",
+            "read_scope": "shared", "day": day, "days": 1, "query": ""}}
+        result = {"events": {"items": [], "truncated": False}}
+        execute = AsyncMock(side_effect=[preview, result])
+        await family.prepare_model_family_proposal(execute, candidate)
+        request = execute.await_args_list[0].args[0]["proposal"]
+        self.assertEqual(request["visibility"], "shared")
+        self.assertEqual(request["days"], 1)
+        self.assertEqual(execute.await_args_list[1].args[0]["scope"], "shared")
+        self.assertEqual(execute.await_args_list[1].args[0]["days"], 1)
+        for choice, expected, actual_scope in (("visible", "unspecified", "visible"),
+                                               ("private", "private", "private")):
+            execute = AsyncMock(side_effect=[{"write_authorized": False, "proposal": {
+                **preview["proposal"], "read_scope": actual_scope}}, result])
+            await family.prepare_model_family_proposal(execute, {**candidate, "visibility": choice})
+            self.assertEqual(execute.await_args_list[0].args[0]["proposal"]["visibility"], expected)
+            self.assertEqual(execute.await_args_list[1].args[0]["scope"], "visible")
+        # A conflicting upstream scope must not trigger a broad read.
+        execute = AsyncMock(return_value={"write_authorized": False, "proposal": {
+            **preview["proposal"], "read_scope": "visible"}})
+        with self.assertRaises(family.FamilyUnavailable):
+            await family.prepare_model_family_proposal(execute, candidate)
+        execute.assert_awaited_once()
+
     async def test_bound_write_and_uncertain_outcome(self):
         good = {"schema_version": 1, "kind": "shopping", "operation_id": OP,
                 "item": row(revision=4, done=True)}

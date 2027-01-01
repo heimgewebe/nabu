@@ -1211,6 +1211,10 @@ class FamilyProposal(Tool):
         "Bei ausdrücklichem Wunsch zum Kalender, Aufgaben oder Einkauf: Suche oder schlage genau eine Aktion vor. "
         "Verneinungen, Zitate, hypothetische Aussagen und widersprüchliche Sichtbarkeit sind keine Schreibaufträge. "
         "Bei Mehrdeutigkeit frage nach. Lasse nicht benötigte Felder weg; keine Endzeit erfinden. "
+        "Bei Leseaufträgen: visibility=shared für gemeinsame Einträge (auch als sichere Voreinstellung), "
+        "private nur für ausdrücklich eigene private Einträge, visible nur für ausdrücklich alle sichtbaren "
+        "gemeinsamen und eigenen privaten Daten. Bei einer Terminsuche für genau ein Datum days=1; "
+        "days=7 oder 31 nur bei entsprechend gewünschtem Zeitraum. "
         "Das Werkzeug führt keine Änderung aus. Ein zurückgegebener Vorschlag muss vom Nutzer "
         "in einem eigenen Gesprächsschritt bestätigt werden."
     )
@@ -1222,7 +1226,7 @@ class FamilyProposal(Tool):
         vol.Optional("start_time"): str,
         vol.Optional("end_time"): str,
         vol.Optional("all_day"): bool,
-        vol.Optional("visibility"): vol.In(["unspecified", "shared", "private"]),
+        vol.Optional("visibility"): vol.In(["unspecified", "shared", "private", "visible"]),
         vol.Optional("quantity"): str,
         vol.Optional("days"): vol.In([1, 7, 31]),
     })
