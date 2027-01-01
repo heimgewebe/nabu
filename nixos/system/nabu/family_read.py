@@ -353,6 +353,7 @@ def full_request(data):
                 if kind != "task" or data["responsibility"] not in ("mine", "unassigned"):
                     raise ValueError("invalid responsibility")
                 params["responsibility"] = data["responsibility"]
+        # Shared date normalization: events and dated tasks both forward from.
         if "from" in data:
             params["from"] = _date(data["from"]).isoformat()
         if "q" in data:
@@ -1093,6 +1094,11 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
     if mode != "action":
         raise FamilyUnavailable()
     kind, action = intent.get("kind"), intent.get("action")
+    if (not isinstance(kind, str) or kind not in _KINDS
+            or action not in ("search", "day_plan", "create", "completion", "remove")
+            or action == "day_plan" and kind != "event"
+            or action == "completion" and kind == "event"):
+        raise FamilyUnavailable()
     scope = intent.get("read_scope", "visible")
     if scope not in ("visible", "shared", "private"):
         raise FamilyUnavailable()

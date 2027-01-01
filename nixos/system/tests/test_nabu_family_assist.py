@@ -282,6 +282,17 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             family._readback(good | {"items": [row(due="2027-01-03")]}, data)
 
+    async def test_inconsistent_non_event_day_plan_fails_closed_before_lookup(self):
+        for kind in ("task", "shopping"):
+            candidate = {"intent": "day_plan", "kind": kind, "day": "2027-01-02", "reply": ""}
+            bad = {"write_authorized": False, "proposal": {
+                "mode": "action", "kind": kind, "action": "day_plan",
+                "day": "2027-01-02", "days": 1, "read_scope": "shared"}}
+            execute = AsyncMock(return_value=bad)
+            with self.subTest(kind=kind), self.assertRaises(family.FamilyUnavailable):
+                await family.prepare_model_family_proposal(execute, candidate)
+            execute.assert_awaited_once()
+
     async def test_event_window_projection_cannot_widen_or_shift(self):
         day = "2027-01-03"
         for action in ("search", "remove"):
