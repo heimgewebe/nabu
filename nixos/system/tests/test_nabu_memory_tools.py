@@ -113,7 +113,8 @@ class MemoryToolTests(unittest.IsolatedAsyncioTestCase):
         context = types.SimpleNamespace(context=types.SimpleNamespace(user_id="alice"),
                                         assistant="conversation", platform="ollama",
                                         agent_id="conversation.nabu_ki_lokal")
-        args = types.SimpleNamespace(tool_args={"intent": "create", "kind": "shopping", "title": "Milch"})
+        args = types.SimpleNamespace(external=False,
+                                     tool_args={"intent": "create", "kind": "shopping", "title": "Milch"})
         call = self.ns["call_family"]
         self.assertTrue((await call(None, self.hass, args, context)).error)
         self.ns["FAMILY_MODEL_CONTEXT"].set({"hass": self.hass, "owner": "alien", "execute": AsyncMock()})
@@ -124,6 +125,10 @@ class MemoryToolTests(unittest.IsolatedAsyncioTestCase):
             "speech": "Vorschlag Milch", "summary": "Milch",
             "payload": {"kind": "shopping", "action": "create"},
         }
+        args.external = True
+        self.assertTrue((await call(None, self.hass, args, context)).error)
+        self.ns["prepare_model_family_proposal"].assert_not_awaited()
+        args.external = False
         prepared = await call(None, self.hass, args, context)
         self.assertFalse(prepared.error)
         self.assertFalse(prepared.data["änderung_ausgeführt"])
