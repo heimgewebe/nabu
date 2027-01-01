@@ -169,6 +169,50 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(store.confirm_operation(owner="alice", pipeline="local", conversation_id="session",
                                                   text="bestätigen"))
 
+    async def test_model_preview_describes_canonical_write_not_untrusted_summary(self):
+        for kind, fields, labels in (
+            ("shopping", {"title": "Milch", "quantity": "2 Liter"}, ("Milch", "2 Liter")),
+            ("task", {"title": "Fahrrad prüfen", "due": "2027-01-03"}, ("Fahrrad prüfen", "2027-01-03")),
+            ("event", {"title": "Arzt", "start": "2027-01-03", "start_time": "09:30",
+                       "zone": "Europe/Berlin", "open_end": True}, ("Arzt", "2027-01-03", "09:30", "offen")),
+        ):
+            with self.subTest(kind=kind):
+                execute = AsyncMock(return_value={"write_authorized": False, "proposal": {
+                    "mode": "action", "kind": kind, "action": "create", "visibility": "private",
+                    "fields": fields, "summary": "Gemeinsam Brot anlegen", "needs_confirmation": True}})
+                prepared = await family.prepare_model_family_proposal(execute, {})
+                for label in (*labels, "privat"):
+                    self.assertIn(label, prepared["speech"])
+                self.assertNotIn("Brot", prepared["speech"])
+                self.assertEqual(prepared["payload"]["fields"], fields)
+                self.assertEqual(prepared["payload"]["visibility"], "private")
+                execute.assert_awaited_once()
+
+    async def test_model_removal_cannot_delete_a_series_or_widen_search_window(self):
+        day = "2027-01-03"
+        proposal = {"write_authorized": False, "proposal": {
+            "mode": "action", "kind": "event", "action": "remove", "query": "Arzt",
+            "day": day, "days": 1, "read_scope": "private", "summary": "Arzt löschen",
+            "needs_confirmation": True}}
+        event = {"event_id": ITEM, "title": "Arzt", "revision": 3,
+                 "occurrence_date": day, "start": day, "visibility": "private"}
+        definition = {"id": ITEM, "title": "Arzt", "revision": 3, "owned": True,
+                      "visibility": "private", "start": day}
+        for extra in ({}, {"frequency": "weekly"}):
+            execute = AsyncMock(side_effect=[proposal, {"events": {"items": [event], "truncated": False}},
+                                             {"event": definition | extra}])
+            refused = await family.prepare_model_family_proposal(execute, {})
+            self.assertNotIn("payload", refused)
+            self.assertEqual(execute.await_args_list[1].args[0]["days"], 1)
+        execute = AsyncMock(side_effect=[proposal, {"events": {"items": [event], "truncated": False}},
+                                         {"event": definition | {"frequency": "none"}}])
+        prepared = await family.prepare_model_family_proposal(execute, {})
+        self.assertIn("privat", prepared["speech"])
+        self.assertIn(day, prepared["speech"])
+        self.assertNotIn(" ab ", prepared["speech"])
+        self.assertEqual(prepared["payload"]["item_id"], ITEM)
+        self.assertEqual(execute.await_count, 3)
+
     async def test_bound_write_and_uncertain_outcome(self):
         good = {"schema_version": 1, "kind": "shopping", "operation_id": OP,
                 "item": row(revision=4, done=True)}
@@ -536,6 +580,14 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(("ordinary", False), await invoke(phrase=blocked))
         self.assertEqual(operation.await_count, 1)
+        # Explicit unsupported commands must not reach the model or arm a write.
+        for phrase in ("Familiengewebe Terminserie Werkstatt ab 2026-12-13 löschen",
+                       "Familiengewebe private Aufgabe anlegen Arzt?"):
+            count = len(delegated)
+            result = await invoke(phrase=phrase)
+            self.assertIn("nicht eindeutig ausführen", result[0])
+            self.assertEqual(len(delegated), count)
+        self.assertEqual(operation.await_count, 1)
         # One model call can only stage a proposal; exact native speech is
         # returned for TTS and no action is sent until the next user turn.
         self.assertEqual(("ordinary", False), await invoke(owner="bob", phrase="Modellvorschlag vorbereiten"))
@@ -543,6 +595,11 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("Vorschlag: privater Einkauf Brot. Sag bestätigen.", True),
                          await invoke(phrase="Modellvorschlag vorbereiten"))
         self.assertEqual(operation.await_count, 1)
+        self.assertEqual(("ordinary", False), await invoke(phrase="Wie spät ist es?"))
+        self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen"))
+        self.assertEqual(operation.await_count, 1)
+        self.assertEqual(("Vorschlag: privater Einkauf Brot. Sag bestätigen.", True),
+                         await invoke(phrase="Modellvorschlag vorbereiten"))
         self.assertEqual("Familiengewebe hat die Änderung bestätigt.", (await invoke(phrase="bestätigen"))[0])
         self.assertEqual(operation.await_count, 2)
         self.assertEqual(operation.await_args.args[1]["fields"], {"title": "Brot"})
@@ -566,6 +623,10 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
                                                  text="bestätigen", now_mono=110))
         self.assertIsNone(store.confirm_operation(owner="alice", pipeline="local", conversation_id="conv1",
                                                  text="bestätigen und Brot", now_mono=110))
+        self.assertIsNone(store.confirm_operation(owner="alice", pipeline="local", conversation_id="conv1",
+                                                 text="bestätigen", now_mono=115))
+        store.bind_operation(owner="alice", pipeline="local", conversation_id="conv1",
+                             payload=payload, summary="Milch gemeinsam", now_mono=115)
         self.assertEqual(store.confirm_operation(owner="alice", pipeline="local", conversation_id="conv1",
                                                 text="bestätigen", now_mono=115), ("confirmed_operation", payload))
         self.assertIsNone(store.confirm_operation(owner="alice", pipeline="local", conversation_id="conv1",

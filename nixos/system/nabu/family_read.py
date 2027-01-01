@@ -643,21 +643,19 @@ class FamilyConfirmationStore:
 
     def confirm_operation(self, *, owner, pipeline, conversation_id, text, now_mono=None):
         """An explicit separate user turn, never a model-generated confirmation."""
-        if not isinstance(text, str):
-            return None
         now = time.monotonic() if now_mono is None else now_mono
         self._prune(now)
         key = (owner, pipeline, conversation_id)
-        entry = self._items.get(key)
-        if entry is None:
+        # Only the immediate next utterance of this authenticated session is
+        # eligible. In particular a new question must disarm the old proposal.
+        entry = self._items.pop(key, None)
+        if entry is None or not isinstance(text, str):
             return None
         command = " ".join(text.casefold().split()).rstrip(".!")
         if command in ("nein", "abbrechen"):
-            self._items.pop(key, None)
             return ("cancelled",)
         if command != "bestätigen":
             return None
-        self._items.pop(key, None)
         return ("confirmed_operation", entry.draft["payload"])
 
     def clear(self, *, owner: str, pipeline: str, conversation_id: str):
@@ -809,11 +807,11 @@ def _voice_fields(kind, field, value):
     raise ValueError("unsupported field")
 
 
-async def _voice_event_target(execute, title, day, *, series, scope="visible"):
+async def _voice_event_target(execute, title, day, *, series, scope="visible", days=None):
     # For series actions, a 31-day window can contain several occurrences of
     # one definition. Never choose between different definitions.
     result = await execute({"kind": "event", "action": "search", "q": title,
-                            "from": day, "days": 31 if series else 1,
+                            "from": day, "days": days if days is not None else (31 if series else 1),
                             "scope": "shared" if scope == "shared" else "visible"})
     section = result["events"]
     if section.get("truncated") is not False:
@@ -985,6 +983,52 @@ async def full_voice(execute, command):
             "speech": "Vorschlag: " + summary + ". Sag bestätigen, um ihn auszuführen, oder abbrechen."}
 
 
+def _model_write_summary(payload, target=None):
+    """Describe exactly the canonical operation, never a parallel summary."""
+    kind, action = payload["kind"], payload["action"]
+    label = {"event": "Termin", "task": "Aufgabe", "shopping": "Einkauf"}[kind]
+    if action == "create":
+        fields = payload["fields"]
+        title = _voice_title(fields["title"])
+        visibility = payload["visibility"]
+        labels = {"start": "Datum", "start_time": "Beginn", "end_time": "Ende",
+                  "zone": "Zeitzone", "due": "fällig", "quantity": "Menge"}
+        allowed = {"event": {"title", "start", "start_time", "end_time", "zone", "open_end"},
+                   "task": {"title", "due"}, "shopping": {"title", "quantity"}}[kind]
+        if set(fields) - allowed:
+            raise FamilyUnavailable()
+        details = []
+        for field in labels:
+            if field in fields:
+                details.append(labels[field] + ": " + _text(fields[field]))
+        if "open_end" in fields:
+            if fields["open_end"] is not True:
+                raise FamilyUnavailable()
+            details.append("Ende offen")
+        if kind == "event" and "start_time" not in fields:
+            details.append("ganztägig")
+        verb = "anlegen"
+    else:
+        if not isinstance(target, dict):
+            raise FamilyUnavailable()
+        title = _voice_title(target["title"])
+        visibility = target["visibility"]
+        details = []
+        if kind == "event":
+            if target.get("frequency") != "none":
+                raise FamilyUnavailable()
+            details.append("Datum: " + _date(target["start"]).isoformat())
+            if target.get("start_at"):
+                details.append("Beginn: " + _time(target["start_at"]))
+        verb = "löschen" if action == "remove" else "als erledigt markieren"
+    if visibility not in ("private", "shared"):
+        raise FamilyUnavailable()
+    summary = f"{label} „{title}“ ({'privat' if visibility == 'private' else 'gemeinsam'})"
+    if details:
+        summary += ", " + ", ".join(details)
+    return summary + " " + verb
+
+
 async def prepare_model_family_proposal(execute, candidate, *, today=None):
     """Ask the authoritative Familienweber to validate the local model proposal.
 
@@ -1028,7 +1072,7 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
     if intent.get("needs_confirmation") is not True:
         raise FamilyUnavailable()
     payload = {"kind": kind, "action": action, "operation_id": str(uuid4())}
-    summary = _text(intent["summary"], 400)
+    target = None
     if action == "create":
         payload.update(fields=intent["fields"], visibility=intent["visibility"])
     elif action in ("completion", "remove"):
@@ -1036,15 +1080,24 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
         if kind == "event":
             if action != "remove":
                 raise FamilyUnavailable()
-            selected = await _voice_event_target(execute, title, intent["day"], series=True, scope=scope)
+            days = intent.get("days", 7)
+            if type(days) is not int or days not in (1, 7, 31):
+                return {"speech": "Bitte wähle einen, sieben oder 31 Tage."}
+            selected = await _voice_event_target(execute, title, intent["day"], series=True,
+                                                 scope=scope, days=days)
             if selected is None or not selected[0]["owned"]:
                 return {"speech": "Kein eindeutiger eigener Termin. Nichts geändert."}
             definition, _occurrence = selected
+            # A natural-language removal does not distinguish an occurrence,
+            # a suffix of a recurrence, or the entire definition. The existing
+            # explicit commands remain the safe path for series and occurrences.
+            if definition.get("frequency") != "none":
+                return {"speech": "Einzelvorkommen oder ganze Terminserie? Bitte nutze den eindeutigen Familiengewebe-Befehl. Nichts geändert."}
+            if ((scope == "private" and definition.get("visibility") != "private")
+                    or (scope == "shared" and definition.get("visibility") != "shared")):
+                return {"speech": "Die Sichtbarkeit ist nicht eindeutig. Nichts geändert."}
+            target = definition
             payload.update(item_id=definition["id"], revision=definition["revision"])
-            if definition.get("frequency") not in (None, "none"):
-                summary = "Ganze Terminserie „" + _text(definition["title"]) + "“ löschen"
-            if definition.get("start"):
-                summary += " ab " + _date(definition["start"]).isoformat()
         else:
             query = {"kind": kind, "action": "search", "q": title, "scope": read_scope}
             if action == "completion":
@@ -1060,13 +1113,13 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
             payload.update(item_id=row["id"], revision=row["revision"])
             if action == "completion":
                 payload["done"] = True
-            if row.get("visibility") in ("shared", "private"):
-                summary += " (privat)" if row["visibility"] == "private" else " (gemeinsam)"
+            target = row
     else:
         raise FamilyUnavailable()
     method, canonical = full_request(payload)
     if method != "POST":
         raise FamilyUnavailable()
+    summary = _model_write_summary(canonical, target)
     return {"speech": "Vorschlag: " + summary + ". Sag bestätigen, um ihn auszuführen, oder abbrechen.",
             "payload": canonical, "summary": summary}
 

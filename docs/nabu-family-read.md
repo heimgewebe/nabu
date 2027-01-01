@@ -213,8 +213,15 @@ Sichtbarkeit. Schreibvorschläge werden anhand des vorhandenen Mitglieder-
 Zugangs, eines eindeutigen Ziels, Revision und Operations-ID vorbereitet;
 erst nach **einem getrennten, exakt gesprochenen „bestätigen“** im selben Konto,
 derselben Pipeline und derselben Unterhaltung, innerhalb von 60 Sekunden, wird
-genau dieser gebundene Payload ausgeführt. „abbrechen“ oder „nein“ verwirft
-ihn. Modelle dürfen nicht selbst bestätigen. Bei TTS wird die kanonische
+genau dieser gebundene Payload ausgeführt. Nur die unmittelbar nächste Äußerung
+dieser Sitzung ist zur Bestätigung berechtigt; jede andere Äußerung verwirft
+den Vorschlag. „abbrechen“ oder „nein“ meldet die Verwerfung. Modelle dürfen
+nicht selbst bestätigen. Die Vorschau wird aus dem kanonischen Payload bzw.
+dem tatsächlich aufgelösten Ziel erzeugt, nicht aus einem separaten
+Zusammenfassungstext. Natürlichsprachliche Löschung einer Terminserie ist
+nicht möglich: Für die ganze Serie bzw. ein einzelnes Vorkommen gibt es die
+bereits vorhandenen expliziten Befehle. Ein ausdrücklich mit Familiengewebe
+begonnener, nicht unterstützter Befehl wird nicht an das Modell weitergereicht. Bei TTS wird die kanonische
 Vorschau aus dem Vorbereitungsergebnis gesprochen. Text-only muss die
 kanonische Vorschau nachweislich exakt darstellen, sonst bleibt die Aktion
 unzulässig. Die temporäre Bestätigung nutzt den vorhandenen Sitzungsstore,

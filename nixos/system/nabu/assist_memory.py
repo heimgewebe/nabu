@@ -547,8 +547,6 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         full_query = followup_query or (
             native_full_query(intent_input) if family is not None else None
         )
-        if personal_family and full_query == ("unsupported",):
-            full_query = None  # valid local model may interpret this free utterance
         if personal_family and family_query is not None and not family[0].permits(owner, host.pipeline.id):
             family_query = None
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
