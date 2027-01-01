@@ -25,24 +25,28 @@ class ToolResultContent:
 def load():
     root = ast.parse(SOURCE.read_text())
     names = {"_context_denial", "_is_context_denial", "_admit_tool_context",
-             "_guard_external_tool"}
+             "_guard_external_tool", "_family_model_context"}
     nodes = [n for n in root.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert len(nodes) == len(names)
     for n in root.body:
         if isinstance(n, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id in ("_MEMORY_TOOL_NAME", "_CONTEXT_CONFLICT")
+                isinstance(t, ast.Name) and t.id in ("_MEMORY_TOOL_NAME", "_FAMILY_TOOL_NAME", "_CONTEXT_CONFLICT")
                 for t in n.targets):
             nodes.append(n)
-        if isinstance(n, ast.ClassDef) and n.name == "PersonalMemory":
+        if isinstance(n, ast.ClassDef) and n.name in ("PersonalMemory", "FamilyProposal"):
             method = next(x for x in n.body if isinstance(x, ast.AsyncFunctionDef)
                           and x.name == "async_call")
-            method.name = "call_memory"
+            method.name = "call_memory" if n.name == "PersonalMemory" else "call_family"
             method.returns = None
             for arg in method.args.args:
                 arg.annotation = None
             nodes.append(method)
     ns = {"ToolResult": result, "memory_tool_available": lambda *_: True,
-          "re": re, "DOMAIN": "nabu_web"}
+          "re": re, "DOMAIN": "nabu_web",
+          "FAMILY_MODEL_CONTEXT": ContextVar("test_family", default=None),
+          "LOCAL_MEMORY_AGENT": "conversation.nabu_ki_lokal",
+          "FamilyUnavailable": type("FamilyUnavailable", (Exception,), {}),
+          "prepare_model_family_proposal": AsyncMock()}
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
                  str(SOURCE), "exec"), ns)
     return ns
@@ -103,6 +107,43 @@ class MemoryToolTests(unittest.IsolatedAsyncioTestCase):
         original.assert_not_awaited()
         self.log(ToolResultContent("nabu_web__grabowski", self.ns["_context_denial"]()))
         self.assertEqual((await self.memory(operation="search")).data, {"memories": []})
+
+    async def test_family_context_is_owner_bound_and_denies_external_tools(self):
+        self.log()
+        context = types.SimpleNamespace(context=types.SimpleNamespace(user_id="alice"),
+                                        assistant="conversation", platform="ollama",
+                                        agent_id="conversation.nabu_ki_lokal")
+        args = types.SimpleNamespace(external=False,
+                                     tool_args={"intent": "create", "kind": "shopping", "title": "Milch"})
+        call = self.ns["call_family"]
+        self.assertTrue((await call(None, self.hass, args, context)).error)
+        self.ns["FAMILY_MODEL_CONTEXT"].set({"hass": self.hass, "owner": "alien", "execute": AsyncMock()})
+        self.assertTrue((await call(None, self.hass, args, context)).error)
+        access = {"hass": self.hass, "owner": "alice", "execute": AsyncMock()}
+        self.ns["FAMILY_MODEL_CONTEXT"].set(access)
+        self.ns["prepare_model_family_proposal"].return_value = {
+            "speech": "Vorschlag Milch", "summary": "Milch",
+            "payload": {"kind": "shopping", "action": "create"},
+        }
+        args.external = True
+        self.assertTrue((await call(None, self.hass, args, context)).error)
+        self.ns["prepare_model_family_proposal"].assert_not_awaited()
+        args.external = False
+        prepared = await call(None, self.hass, args, context)
+        self.assertFalse(prepared.error)
+        self.assertFalse(prepared.data["änderung_ausgeführt"])
+        self.assertIn("prepared", access)
+        # A second tool call cannot replace the bound proposal.
+        self.assertTrue((await call(None, self.hass, args, context)).error)
+        self.ns["prepare_model_family_proposal"].assert_awaited_once()
+        other, original = self.other()
+        self.assertTrue((await other.async_call(self.hass, None, self.context)).error)
+        original.assert_not_awaited()
+        self.assertTrue((await self.memory(operation="search")).error)
+        # Externally admitted context cannot be switched to private family either.
+        self.log()
+        self.assertFalse((await other.async_call(self.hass, None, self.context)).error)
+        self.assertFalse(self.ns["_admit_tool_context"](self.hass, memory=False, family=True))
 
     async def test_parallel_admission_both_orders(self):
         for first_memory in (True, False):

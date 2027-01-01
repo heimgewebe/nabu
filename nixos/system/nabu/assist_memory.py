@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
+from importlib import import_module
 import asyncio
 import inspect
 import logging
@@ -19,7 +20,9 @@ from zoneinfo import ZoneInfo
 
 from .conversation_memory import ConversationMemory, MAX_TEXT, MAX_MEMORY_TOPIC
 from .family_read import (FAMILY_READ, FAMILY_ENGINE, FAMILY_ASSIST, FAMILY_FULL_ENGINE,
-                          native_family_query, native_full_query, full_voice, speech as family_speech)
+                          FAMILY_MODEL_CONTEXT, AmbiguousFamilyCommand, FamilyConfirmationStore,
+                          execute_confirmed_family_proposal, native_family_query, native_full_query,
+                          full_voice, speech as family_speech)
 
 _LOGGER = logging.getLogger(__name__)
 SUPPORTED_HA_VERSION = "2026.12.2"
@@ -476,6 +479,22 @@ async def _semantic_briefing(model, evidence):
     return _excerpt(message["content"], BRIEFING_MAX_SPEECH)
 
 
+def publish_family_model_result(result, *, hass, text, conversation_id, context,
+                                agent_id, device_id, satellite_id):
+    """Finalize only the exact authorized turn, before HA serializes its result."""
+    access = FAMILY_MODEL_CONTEXT.get()
+    if (access is not None and not access.get("published")
+            and access.get("prepared") and access["hass"] is hass
+            and access.get("context") is context and access.get("text") == text
+            and access["owner"] == context.user_id
+            and access["conversation_id"] == conversation_id
+            and result.conversation_id == conversation_id
+            and agent_id == LOCAL_MEMORY_AGENT
+            and access.get("device_id") == device_id and satellite_id is None):
+        access["publish"](result)
+    return result
+
+
 def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False,
                            forget_named=None):
     """Intercept explicit private recall or named deletion before the agent log.
@@ -492,6 +511,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
         from homeassistant.components.conversation import ConversationResult
         from homeassistant.components.conversation.chat_log import current_chat_log
+        conversation_api = import_module("homeassistant.components.conversation")
         from homeassistant.helpers.chat_session import async_get_chat_session
         from homeassistant.helpers.intent import IntentResponse
 
@@ -505,26 +525,111 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
 
+    family_confirmations = FamilyConfirmationStore()
+
     @wraps(original)
     async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
         host = self.host
         family = getattr(hass, "data", {}).get(FAMILY_READ)
         family_query = native_family_query(intent_input) if family is not None else None
         full = getattr(hass, "data", {}).get(FAMILY_ASSIST)
-        # Explicit family commands fail closed. Ordinary language is claimed
-        # only for an account and local pipeline configured for full assistance.
-        natural_full = (full is not None and full[0].permits_full(host.context.user_id, host.pipeline.id)
+        # The local model interprets unconstrained speech. Only the exact
+        # authenticated personal Assist pipeline can expose family proposal tools.
+        owner = host.context.user_id
+        natural_full = (full is not None and full[0].permits_full(owner, host.pipeline.id)
                         and host.pipeline.conversation_engine == LOCAL_MEMORY_AGENT
                         and getattr(host.pipeline, "stt_engine", None) in (None, LOCAL_MEMORY_STT))
-        full_query = (native_full_query(intent_input, allow_natural=natural_full)
-                      if family is not None else None)
+        personal_family = False
+        if (natural_full and host.hass is hass and host.satellite_id is None and current_chat_log.get() is None
+                and (host.end_stage == "intent" or
+                     (host.end_stage == "tts" and host.pipeline.tts_engine in full[0].tts_engines))):
+            try:
+                if host.device_id is not None:
+                    from homeassistant.helpers import entity_registry as er
+                    if any(e.entity_id.startswith("assist_satellite.")
+                           for e in er.async_entries_for_device(er.async_get(hass), host.device_id)):
+                        raise ValueError("shared satellite")
+                with async_get_chat_session(hass, conversation_id, context=host.context) as session:
+                    personal_family = session.user_id == owner and session.conversation_id == conversation_id
+            except Exception:
+                personal_family = False
+
+        # Exact confirmation is a separate user utterance, not an LLM tool.
+        followup_query = (
+            family_confirmations.confirm_operation(
+                owner=owner, pipeline=host.pipeline.id,
+                conversation_id=conversation_id, text=intent_input,
+            )
+            if personal_family else None
+        )
+        full_query = followup_query or (
+            native_full_query(intent_input) if family is not None else None
+        )
+        if personal_family and family_query is not None and not family[0].permits(owner, host.pipeline.id):
+            family_query = None
         days = _native_briefing_days(intent_input) if policy is not None and policy.native_briefings else None
         forget_topic = (_native_forget_topic(intent_input)
                         if policy is not None and policy.semantic_memory and forget_named is not None
                         else None)
         if host.hass is not hass or (days is None and family_query is None and full_query is None and forget_topic is None):
-            return await original(self, intent_input, conversation_id,
-                                  conversation_extra_system_prompt)
+            if not personal_family:
+                return await original(self, intent_input, conversation_id,
+                                      conversation_extra_system_prompt)
+            # Reuse the already installed native conversation-result hook.
+            # If it is unavailable, do not expose the family proposal tool.
+            if getattr(getattr(conversation_api, "async_converse", None),
+                       "_nabu_family_result_hass", None) is not hass:
+                return await original(self, intent_input, conversation_id,
+                                      conversation_extra_system_prompt)
+
+            async def execute_model_proposal(data):
+                return await full[1](owner, data)
+
+            def publish(result):
+                prepared = access["prepared"]
+                response = IntentResponse(language=host.pipeline.conversation_language)
+                response.async_set_speech(prepared["speech"])
+                family_confirmations.bind_operation(
+                    owner=owner, pipeline=host.pipeline.id,
+                    conversation_id=conversation_id, payload=prepared["payload"],
+                    summary=prepared["summary"],
+                )
+                result.response = response
+                result.continue_conversation = True
+                access["published"] = True
+
+            access = {
+                "hass": hass, "owner": owner, "pipeline": host.pipeline.id,
+                "conversation_id": conversation_id, "execute": execute_model_proposal,
+                "context": host.context, "text": intent_input, "device_id": host.device_id,
+                "publish": publish,
+                "reference_day": datetime.now(ZoneInfo("Europe/Berlin")).date(),
+            }
+            token = FAMILY_MODEL_CONTEXT.set(access)
+            # Do not let streamed model paraphrases reach TTS before the
+            # canonical proposal result is ready. Restore the native stream
+            # for the ordinary non-streamed TTS stage of this same run.
+            stream = getattr(self, "tts_stream", None)
+            if stream is not None:
+                self.tts_stream = None
+            completed = False
+            try:
+                result = await original(self, intent_input, conversation_id,
+                                        conversation_extra_system_prompt)
+                prepared = access.get("prepared")
+                if prepared and (not access.get("published")
+                        or not isinstance(result, tuple) or not result
+                        or result[0] != prepared["speech"]):
+                    return "Der Vorschlag wurde nicht eindeutig dargestellt. Bitte erneut versuchen.", False
+                completed = True
+                return result
+            finally:
+                if not completed:
+                    family_confirmations.clear(owner=owner, pipeline=host.pipeline.id,
+                                               conversation_id=conversation_id)
+                if stream is not None:
+                    self.tts_stream = stream
+                FAMILY_MODEL_CONTEXT.reset(token)
 
         # A recognized private command never falls through to the model,
         # including a denied or unsuccessful deletion.
@@ -533,6 +638,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                   "Das persönliche Gedächtnis ist in dieser Assist-Sitzung nicht verfügbar."
                   if forget_topic is not None else
                   "Gesprächsbriefings sind in dieser Assist-Sitzung nicht verfügbar.")
+        continue_conversation = False
         family_route = family_query is not None or full_query is not None
         active_policy = family[0] if family_route else policy
         tts_engines = active_policy.tts_engines if family_route else policy.briefing_tts_engines
@@ -561,7 +667,22 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                         if full_query is not None:
                             async def execute(data):
                                 return await full[1](owner, data)
-                            speech = await full_voice(execute, full_query)
+                            if full_query[0] == "confirmed_operation":
+                                speech = await execute_confirmed_family_proposal(execute, full_query[1])
+                            elif full_query[0] == "cancelled":
+                                speech = "Alles klar, nichts geändert."
+                            else:
+                                prepared = await full_voice(execute, full_query)
+                                if isinstance(prepared, dict):
+                                    family_confirmations.bind_operation(
+                                        owner=owner, pipeline=host.pipeline.id,
+                                        conversation_id=conversation_id, payload=prepared["payload"],
+                                        summary=prepared["summary"],
+                                    )
+                                    speech = prepared["speech"]
+                                    continue_conversation = True
+                                else:
+                                    speech = prepared
                         elif family_query is not None:
                             speech = family_speech(await family[1](owner, *family_query))
                         elif forget_topic is not None:
@@ -580,12 +701,15 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
                         else:
                             result = await build_briefing(owner, {"days": days})
                             speech = result["speech"]
+            except AmbiguousFamilyCommand as err:
+                speech = str(err)
             except Exception:
                 # Do not log history, session identifiers or raw exception details.
                 _LOGGER.warning("NABU: private direct retrieval unavailable")
 
         # No chat-log delta or continued-conversation agent is emitted. The
         # normal processor sends the returned speech to TTS, if requested.
+        # Clients use INTENT_END to decide whether to open the next turn.
         host.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
             "engine": (FAMILY_FULL_ENGINE if full_query is not None else
                        FAMILY_ENGINE if family_query is not None else
@@ -597,10 +721,22 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         }))
         response = IntentResponse(language=host.pipeline.conversation_language)
         response.async_set_speech(speech)
-        result = ConversationResult(response=response, conversation_id=conversation_id)
-        host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
-            "processed_locally": True, "intent_output": result.as_dict(),
-        }))
+        result = ConversationResult(response=response, conversation_id=conversation_id,
+                                    continue_conversation=continue_conversation)
+        # HA's second processor return value is the satellite-area
+        # acknowledgement flag, not continuation. Use HA's native agent state.
+        self._conversation_data.continue_conversation_agent = (
+            LOCAL_MEMORY_AGENT if continue_conversation else None)
+        try:
+            host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
+                "processed_locally": True, "intent_output": result.as_dict(),
+            }))
+        except BaseException:
+            if continue_conversation:
+                family_confirmations.clear(owner=owner, pipeline=host.pipeline.id,
+                                           conversation_id=conversation_id)
+                self._conversation_data.continue_conversation_agent = None
+            raise
         return speech, False
 
     recognize_intent._nabu_private_recall = True

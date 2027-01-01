@@ -428,6 +428,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
         from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
         from homeassistant.components.assist_pipeline.vad import VoiceCommandSegmenter
         from homeassistant.components.conversation.chat_log import current_chat_log
+        from .assist_memory import publish_family_model_result
         from homeassistant.exceptions import Unauthorized
         from homeassistant.helpers.chat_session import async_get_chat_session
 
@@ -549,9 +550,15 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
                 or agent_id != DIALOGUE_AGENT or language != "de"
                 or scope["host"].device_id != device_id
                 or scope["host"].satellite_id != satellite_id):
-            return await original_converse(
+            result = await original_converse(
                 hass, text, conversation_id, context, language, agent_id,
                 device_id, satellite_id, extra_system_prompt)
+            # Personal family turns do not use the shared-satellite dialogue
+            # scope, but share this existing result hook before INTENT_END.
+            return publish_family_model_result(
+                result, hass=hass, text=text, conversation_id=conversation_id,
+                context=context, agent_id=agent_id, device_id=device_id,
+                satellite_id=satellite_id)
         scope["called"] = True
         # Preserve the native extra prompt (including its prior-session
         # reuse semantics); append the policy once and keep it cache-stable.
@@ -725,6 +732,7 @@ def register_native_dialogue_mode(hass: HomeAssistant) -> bool:
     for fn in (stream, converse, recognize_intent):
         fn._nabu_dialogue_hass = hass
     processor._speech_to_text_stream = stream
+    converse._nabu_family_result_hass = hass
     conversation.async_converse = converse
     processor.recognize_intent = recognize_intent
     return True

@@ -21,7 +21,8 @@ from homeassistant.components.llm import LLMTools
 from .grabowski_client import GrabowskiUnavailable, mcp_call, read_request, normalize_read_operation, compact_result, register_obligation, start_chatgpt_browser_voice, start_chatgpt_browser_text
 from .chatgpt_client import ChatGPTUnavailable, chatgpt_answer
 from .radio import resolve_radio
-from .assist_memory import memory_tool_available
+from .assist_memory import LOCAL_MEMORY_AGENT, memory_tool_available
+from .family_read import FAMILY_MODEL_CONTEXT, FamilyUnavailable, prepare_model_family_proposal
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.llm import (
@@ -33,7 +34,8 @@ DOMAIN = "nabu_web"
 # boundary. Grabowski is local, but its results may contain untrusted
 # text and its work requests may be forwarded to external agents.
 _MEMORY_TOOL_NAME = "nabu_web__memory"
-_CONTEXT_CONFLICT = "Persönliche Erinnerungen und externe Werkzeuge nicht im selben Gesprächskontext verwenden."
+_FAMILY_TOOL_NAME = "nabu_web__family_propose"
+_CONTEXT_CONFLICT = "Persönliche Erinnerungen, private Familiendaten und externe Werkzeuge nicht im selben Gesprächskontext verwenden."
 TIMEOUT = aiohttp.ClientTimeout(total=15)
 BROWSER_URL = "http://127.0.0.1:9224"
 
@@ -1141,7 +1143,7 @@ def _is_context_denial(result):
     return result.error and result.data == {"error": _CONTEXT_CONFLICT}
 
 
-def _admit_tool_context(hass, *, memory):
+def _admit_tool_context(hass, *, memory, family=False):
     """Admit one tool family in the existing HA chat log, before any await.
 
     HA may start parallel streaming tool tasks before appending their
@@ -1152,13 +1154,13 @@ def _admit_tool_context(hass, *, memory):
     try:
         from homeassistant.components.conversation.chat_log import current_chat_log, ToolResultContent
     except ImportError:
-        return not memory
+        return not memory and not family
     log = current_chat_log.get()
     if log is None or log.hass is not hass:
-        return not memory
-    family = "memory" if memory else "other"
+        return not memory and not family
+    tool_family = "memory" if memory else "family" if family else "other"
     reserved = getattr(log, "_nabu_tool_family", None)
-    if reserved is not None and reserved != family:
+    if reserved is not None and reserved != tool_family:
         return False
     # Cover pre-existing tool results as well. A refusal is not an
     # admitted tool call, so it must not poison the winning family.
@@ -1167,10 +1169,11 @@ def _admit_tool_context(hass, *, memory):
             continue
         if _is_context_denial(row.result):
             continue
-        previous = "memory" if row.tool_name == _MEMORY_TOOL_NAME else "other"
-        if previous != family:
+        previous = ("memory" if row.tool_name == _MEMORY_TOOL_NAME else
+                    "family" if row.tool_name == _FAMILY_TOOL_NAME else "other")
+        if previous != tool_family:
             return False
-    log._nabu_tool_family = family
+    log._nabu_tool_family = tool_family
     return True
 
 
@@ -1185,6 +1188,70 @@ def _guard_external_tool(tool):
 
     tool.async_call = guarded
     return tool
+
+
+def _family_model_context(hass, llm_context):
+    """No model-supplied user, route, or conversation identity is accepted."""
+    ctx = FAMILY_MODEL_CONTEXT.get()
+    owner = getattr(getattr(llm_context, "context", None), "user_id", None)
+    if (ctx is None or ctx["hass"] is not hass or ctx["owner"] != owner
+            or getattr(llm_context, "platform", None) != "ollama"
+            or getattr(llm_context, "agent_id", None) != LOCAL_MEMORY_AGENT
+            or getattr(llm_context, "assistant", None) != "conversation"):
+        return None
+    return ctx
+
+
+class FamilyProposal(Tool):
+    """Typed Familienweber proposal; only an independent user turn can confirm."""
+
+    name = _FAMILY_TOOL_NAME
+    title = "Familiengewebe lesen oder eine Änderung zur Bestätigung vorschlagen"
+    description = (
+        "Bei ausdrücklichem Wunsch zum Kalender, Aufgaben oder Einkauf: Suche oder schlage genau eine Aktion vor. "
+        "Verneinungen, Zitate, hypothetische Aussagen und widersprüchliche Sichtbarkeit sind keine Schreibaufträge. "
+        "Bei Mehrdeutigkeit frage nach. Lasse nicht benötigte Felder weg; keine Endzeit erfinden. "
+        "Bei Leseaufträgen: visibility=shared für gemeinsame Einträge (auch als sichere Voreinstellung), "
+        "private nur für ausdrücklich eigene private Einträge, visible nur für ausdrücklich alle sichtbaren "
+        "gemeinsamen und eigenen privaten Daten. Bei einer Terminsuche für genau ein Datum days=1; "
+        "days=7 oder 31 nur bei entsprechend gewünschtem Zeitraum. "
+        "Das Werkzeug führt keine Änderung aus. Ein zurückgegebener Vorschlag muss vom Nutzer "
+        "in einem eigenen Gesprächsschritt bestätigt werden."
+    )
+    parameters = vol.Schema({
+        vol.Required("intent"): vol.In(["search", "day_plan", "create", "completion", "remove"]),
+        vol.Required("kind"): vol.In(["event", "task", "shopping"]),
+        vol.Optional("title"): str,
+        vol.Optional("day"): str,
+        vol.Optional("start_time"): str,
+        vol.Optional("end_time"): str,
+        vol.Optional("all_day"): bool,
+        vol.Optional("visibility"): vol.In(["unspecified", "shared", "private", "visible"]),
+        vol.Optional("quantity"): str,
+        vol.Optional("days"): vol.In([1, 7, 31]),
+    })
+    annotations = ToolAnnotations(read_only=False, destructive=False, open_world=False)
+    integration = DOMAIN
+
+    async def async_call(self, hass: HomeAssistant, tool_input: ToolInput,
+                         llm_context: LLMContext) -> ToolResult:
+        ctx = _family_model_context(hass, llm_context)
+        if tool_input.external or ctx is None or not _admit_tool_context(hass, memory=False, family=True):
+            return _context_denial()
+        # Multiple streamed calls cannot prepare several conflicting writes.
+        if ctx.get("inflight") or ctx.get("prepared"):
+            return ToolResult(data={"error": "Nur ein Familienvorschlag pro Gesprächsschritt."}, error=True)
+        ctx["inflight"] = True
+        try:
+            candidate = {**tool_input.tool_args, "reply": ""}
+            result = await prepare_model_family_proposal(ctx["execute"], candidate, today=ctx.get("reference_day"))
+            if result.get("payload"):
+                ctx["prepared"] = result
+            return ToolResult(data={"antwort": result["speech"], "änderung_ausgeführt": False})
+        except (FamilyUnavailable, ValueError, TypeError, KeyError):
+            return ToolResult(data={"error": "Familiengewebe konnte den Vorschlag nicht sicher prüfen."}, error=True)
+        finally:
+            ctx["inflight"] = False
 
 
 class PersonalMemory(Tool):
@@ -1362,4 +1429,12 @@ def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -
     result.tools = [_guard_external_tool(t) for t in result.tools]
     if memory_tool_available(hass, llm_context):
         result.tools.append(PersonalMemory())
+    if _family_model_context(hass, llm_context) is not None:
+        result.tools.append(FamilyProposal())
+        result.prompt += (
+            " Nutze nabu_web__family_propose bei einem klaren Familienwunsch. "
+            "Alle Schreibaktionen sind zunächst Vorschläge. Niemals eine Wirkung behaupten, "
+            "bevor die getrennte Benutzerbestätigung einen echten Erfolg meldet. "
+            "Persönliche Familiendaten nie an externe Werkzeuge übergeben."
+        )
     return result

@@ -1,16 +1,18 @@
 """Account-bound Familiengewebe routes, using the existing scoped HTTP API.
 
 Shared reads stay read-only. Full assistance is a separate explicit device mapping.
-No model tool, URL argument, credential issuance or local family data store.
+The local model proposes through the existing authenticated family API; no arbitrary URL, credential issuance or local family data store.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import asyncio
 import json
 import logging
 import re
+import time
 from types import MappingProxyType
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -22,6 +24,8 @@ _LOGGER = logging.getLogger(__name__)
 FAMILY_READ = "nabu_web.family_read"
 FAMILY_ENGINE = "nabu_family_read"
 FAMILY_ASSIST = "nabu_web.family_assist"
+# Set only during the approved, authenticated local Assist pipeline.
+FAMILY_MODEL_CONTEXT = ContextVar("nabu_family_model_context", default=None)
 FAMILY_FULL_ENGINE = "nabu_family_assist"
 ZONE = ZoneInfo("Europe/Berlin")
 MAX_BYTES = 512 * 1024
@@ -332,7 +336,15 @@ def full_request(data):
                 raise ValueError("invalid days")
             params["days"] = str(days)
         else:
-            _exact_keys(data, base, {"scope", "q", "status", "responsibility"})
+            optional = {"scope", "q", "status", "responsibility"}
+            if kind == "task":
+                optional |= {"from", "days"}
+            _exact_keys(data, base, optional)
+            if "from" in data or "days" in data:
+                days = data.get("days")
+                if "from" not in data or type(days) is not int or not 1 <= days <= 31:
+                    raise ValueError("invalid task date window")
+                params["days"] = str(days)
             state = data.get("status", "all")
             if state not in ("all", "open", "done"):
                 raise ValueError("invalid status")
@@ -341,6 +353,7 @@ def full_request(data):
                 if kind != "task" or data["responsibility"] not in ("mine", "unassigned"):
                     raise ValueError("invalid responsibility")
                 params["responsibility"] = data["responsibility"]
+        # Shared date normalization: events and dated tasks both forward from.
         if "from" in data:
             params["from"] = _date(data["from"]).isoformat()
         if "q" in data:
@@ -548,10 +561,27 @@ def _readback(result, data):
         if result.get("kind") != kind:
             raise ValueError("wrong kind")
         _read_group(result, scope)
+        if kind == "task" and "from" in data:
+            start = _date(data["from"])
+            for row in result["items"]:
+                if not 0 <= (_date(row["due"]) - start).days < data["days"]:
+                    raise ValueError("task outside requested date window")
     return result
 
 
 async def full_operation(policy, device, data):
+    if isinstance(data, dict) and data.get("action") == "proposal":
+        _exact_keys(data, {"action", "schema_version", "reference_day", "proposal"})
+        if (type(data["schema_version"]) is not int or data["schema_version"] != 1
+                or not isinstance(data["proposal"], dict)
+                or len(json.dumps(data["proposal"], ensure_ascii=False, allow_nan=False).encode()) > 4096):
+            raise ValueError("invalid proposal")
+        _date(data["reference_day"])
+        # Explicitly read-only proposal branch; never enter write receipt logic.
+        result = await full_http(policy, device, "POST", data)
+        if result.get("write_authorized") is not False or not isinstance(result.get("proposal"), dict):
+            raise FamilyUnavailable()
+        return result
     method, payload = full_request(data)
     if method == "GET":
         result = await full_http(policy, device, method, payload)
@@ -580,35 +610,89 @@ async def full_operation(policy, device, data):
                     "operation_id": payload["operation_id"], "status": "unknown"}
 
 
-def native_full_query(text, *, allow_natural=True):
-    """Explicit local family commands, before the general model/chat log.
+class AmbiguousFamilyCommand(ValueError):
+    """Spoken rejection for negated, multi-action, or ambiguous family mutations."""
 
-    Recognized but unsupported/ambiguous commands fail closed. No inferred
-    visibility or mutation of a fuzzy match. Structured service covers the
-    remaining canonical operation parameters.
+
+@dataclass
+class PendingFamilyConfirmation:
+    owner: str
+    pipeline: str
+    conversation_id: str
+    draft: dict
+    expires_at: float
+
+
+class FamilyConfirmationStore:
+    """One short-lived owner/pipeline/conversation-bound exact operation."""
+
+    TTL_SECONDS = 60.0
+    MAX_ITEMS = 64
+
+    def __init__(self):
+        self._items: dict[tuple[str, str, str], PendingFamilyConfirmation] = {}
+
+    def _prune(self, now_mono: float):
+        expired = [k for k, v in self._items.items() if v.expires_at <= now_mono]
+        for k in expired:
+            self._items.pop(k, None)
+
+    def bind_operation(self, *, owner, pipeline, conversation_id, payload, summary, now_mono=None):
+        """Keep exactly one validated, immutable proposed operation for this session."""
+        if not (identity(owner) and identity(pipeline) and identity(conversation_id)):
+            raise ValueError("unbound family confirmation")
+        method, canonical = full_request(payload)
+        if method != "POST" or not isinstance(summary, str) or not summary:
+            raise ValueError("invalid family confirmation")
+        now = time.monotonic() if now_mono is None else now_mono
+        self._prune(now)
+        if len(self._items) >= self.MAX_ITEMS:
+            oldest = min(self._items, key=lambda k: self._items[k].expires_at)
+            self._items.pop(oldest, None)
+        self._items[(owner, pipeline, conversation_id)] = PendingFamilyConfirmation(
+            owner=owner, pipeline=pipeline, conversation_id=conversation_id,
+            draft={"payload": json.loads(json.dumps(canonical)), "summary": summary},
+            expires_at=now + self.TTL_SECONDS,
+        )
+
+    def confirm_operation(self, *, owner, pipeline, conversation_id, text, now_mono=None):
+        """An explicit separate user turn, never a model-generated confirmation."""
+        now = time.monotonic() if now_mono is None else now_mono
+        self._prune(now)
+        key = (owner, pipeline, conversation_id)
+        # Only the immediate next utterance of this authenticated session is
+        # eligible. In particular a new question must disarm the old proposal.
+        entry = self._items.pop(key, None)
+        if entry is None or not isinstance(text, str):
+            return None
+        command = " ".join(text.casefold().split()).rstrip(".!")
+        if command in ("nein", "abbrechen"):
+            return ("cancelled",)
+        if command != "bestätigen":
+            return None
+        return ("confirmed_operation", entry.draft["payload"])
+
+    def clear(self, *, owner: str, pipeline: str, conversation_id: str):
+        self._items.pop((owner, pipeline, conversation_id), None)
+
+def native_full_query(text):
+    """Explicit labelled advanced command format only.
+
+    Free language belongs to the local model tool. Even these legacy,
+    explicit commands produce a proposal and require confirmation.
     """
     if not isinstance(text, str):
         return None
-    phrase = " ".join(text.split()).rstrip("?!." )
+    raw_phrase = " ".join(text.split())
+    phrase = raw_phrase.rstrip("?!.")
     phrase = re.sub(r"^familiengewebe\s*[:,]\s*", "Familiengewebe ", phrase, flags=re.IGNORECASE)
     lower = phrase.casefold()
     if len(phrase) > 400:
         return ("unsupported",) if lower.startswith("familiengewebe ") else None
-    shared_add = re.fullmatch(r"(?:bitte )?setze (.+?) auf unsere einkaufsliste", phrase, re.IGNORECASE)
-    if allow_natural and shared_add:
-        return ("create", "shopping", shared_add.group(1), "shared")
-    natural_reads = {
-        "was steht heute in meinem kalender": ("search", "event", "heute"),
-        "was steht morgen in meinem kalender": ("search", "event", "morgen"),
-        "was habe ich heute vor": ("day_plan", "event", "heute"),
-        "was steht auf meiner einkaufsliste": ("search", "shopping"),
-        "welche aufgaben habe ich": ("search", "task"),
-        "welche aufgaben habe ich noch": ("search", "task"),
-    }
-    if allow_natural and lower in natural_reads:
-        return natural_reads[lower]
     if not lower.startswith("familiengewebe "):
         return None
+    if "?" in raw_phrase:
+        return ("unsupported",)
     command = phrase[len("familiengewebe "):]
     reads = {"tagesplan": ("day_plan", "event"), "termine": ("search", "event"),
              "aufgaben": ("search", "task"), "einkaufsliste": ("search", "shopping")}
@@ -621,6 +705,8 @@ def native_full_query(text, *, allow_natural=True):
         r"(privaten|gemeinsamen) termin anlegen (.+?) am (heute|morgen|\d{4}-\d{2}-\d{2})"
         r"(?: von (\d{2}:\d{2}) bis (\d{2}:\d{2}))?", command, re.IGNORECASE)
     if event:
+        if event[4] and event[5] and event[4] >= event[5]:
+            return ("unsupported",)
         return ("create_event", "event", event[2], "private" if event[1].casefold() == "privaten" else "shared",
                 event[3].casefold(), event[4], event[5])
     add = re.fullmatch(r"(private|gemeinsame) (aufgabe|einkauf) anlegen (.+)", command, re.IGNORECASE)
@@ -667,8 +753,8 @@ def native_full_query(text, *, allow_natural=True):
 
 def _voice_title(title):
     title = _text(title).strip()
-    if not title or re.search(r"\b(?:nicht|alle|alles|oder|und|danach|anschließend)\b", title, re.IGNORECASE):
-        raise ValueError("ambiguous title")
+    if not title:
+        raise AmbiguousFamilyCommand("Bitte nenne einen eindeutigen Eintrag.")
     return title
 
 
@@ -678,6 +764,12 @@ def _voice_day(value):
         return today.isoformat()
     if value == "morgen":
         return (today + timedelta(days=1)).isoformat()
+    if value == "übermorgen":
+        return (today + timedelta(days=2)).isoformat()
+    weekdays = ("montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag")
+    if value in weekdays:
+        delta = (weekdays.index(value) - today.weekday()) % 7
+        return (today + timedelta(days=delta or 7)).isoformat()
     return _date(value).isoformat()
 
 
@@ -729,17 +821,18 @@ def _voice_fields(kind, field, value):
     raise ValueError("unsupported field")
 
 
-async def _voice_event_target(execute, title, day, *, series):
+async def _voice_event_target(execute, title, day, *, series, scope="visible", days=None):
     # For series actions, a 31-day window can contain several occurrences of
     # one definition. Never choose between different definitions.
     result = await execute({"kind": "event", "action": "search", "q": title,
-                            "from": day, "days": 31 if series else 1})
+                            "from": day, "days": days if days is not None else (31 if series else 1),
+                            "scope": "shared" if scope == "shared" else "visible"})
     section = result["events"]
     if section.get("truncated") is not False:
         return None
     candidates = {}
     for row in section["items"]:
-        if row["title"].casefold() != title.casefold():
+        if row["title"].casefold() != title.casefold() or (scope == "private" and row.get("visibility") != "private"):
             continue
         key = _uuid_text(row["event_id"])
         revision = _revision(row["revision"])
@@ -760,10 +853,50 @@ async def _voice_event_target(execute, title, day, *, series):
     return definition, target
 
 
+def _format_voice_read(result, kind, action, *, private_only=False):
+    if action == "day_plan":
+        groups = [(k, result[k]) for k in ("events", "tasks", "shopping")]
+        replies = result.get("reply_deadlines")
+        if replies and (replies["items"] or replies["truncated"]):
+            # State the outstanding deadlines before long lists consume the speech budget.
+            groups.insert(0, ("reply_deadlines", replies))
+    elif kind == "event":
+        groups = [("events", result["events"])]
+    else:
+        groups = [(kind, result)]
+    segments = []
+    for label, group in groups:
+        rows = group["items"]
+        if private_only:
+            rows = [row for row in rows if row.get("visibility") == "private"]
+        names = []
+        for row in rows[:8]:
+            name = _text(row["title"])
+            if label == "events":
+                name = (_time(row["start_at"])[:16].replace("T", " ") + " Uhr: " + name
+                        if row.get("start_at") else str(row.get("start", "")) + " ganztägig: " + name)
+            elif label == "reply_deadlines":
+                name += ", Antwort bis " + _date(row["due"]).strftime("%d.%m.%Y")
+            elif row.get("due"):
+                name += ", fällig " + _date(row["due"]).strftime("%d.%m.")
+            elif row.get("quantity"):
+                name += ", " + _text(row["quantity"], 100)
+            names.append(name)
+        suffix = " (Ausschnitt)" if group.get("truncated") or len(rows) > 8 else ""
+        label = {"events": "Termine", "tasks": "Aufgaben", "task": "Aufgaben",
+                 "shopping": "Einkauf", "reply_deadlines": "Offene Rückmeldungen"}[label]
+        empty = "im Ausschnitt keine passenden Einträge; weitere möglich" if group.get("truncated") else "keine Einträge"
+        segments.append(label + ": " + ("; ".join(names) if names else empty) + (suffix if names else ""))
+    return ". ".join(segments)[:1600]
+
+
 async def full_voice(execute, command):
+    """Explicit labelled command: reads or a typed preview, never a write."""
     action = command[0]
     if action == "unsupported":
         return "Diesen Familiengewebe-Befehl kann ich noch nicht eindeutig ausführen."
+    if action == "clarify":
+        return command[1]
     kind = command[1]
     if action in ("search", "day_plan"):
         query = {"kind": kind, "action": action}
@@ -774,37 +907,7 @@ async def full_voice(execute, command):
             if action == "search":
                 query["days"] = 1
         result = await execute(query)
-        if action == "day_plan":
-            groups = [(k, result[k]) for k in ("events", "tasks", "shopping")]
-            replies = result.get("reply_deadlines")
-            if replies and (replies["items"] or replies["truncated"]):
-                # State the outstanding deadlines before long lists consume the speech budget.
-                groups.insert(0, ("reply_deadlines", replies))
-        elif kind == "event":
-            groups = [("events", result["events"])]
-        else:
-            groups = [(kind, result)]
-        segments = []
-        for label, group in groups:
-            rows = group["items"]
-            names = []
-            for row in rows[:8]:
-                name = _text(row["title"])
-                if label == "events":
-                    name = (_time(row["start_at"])[:16].replace("T", " ") + " Uhr: " + name
-                            if row.get("start_at") else str(row.get("start", "")) + " ganztägig: " + name)
-                elif label == "reply_deadlines":
-                    name += ", Antwort bis " + _date(row["due"]).strftime("%d.%m.%Y")
-                elif row.get("due"):
-                    name += ", fällig " + _date(row["due"]).strftime("%d.%m.")
-                elif row.get("quantity"):
-                    name += ", " + _text(row["quantity"], 100)
-                names.append(name)
-            suffix = " (Ausschnitt)" if group.get("truncated") or len(rows) > 8 else ""
-            label = {"events": "Termine", "tasks": "Aufgaben", "task": "Aufgaben",
-                     "shopping": "Einkauf", "reply_deadlines": "Offene Rückmeldungen"}[label]
-            segments.append(label + ": " + ("; ".join(names) if names else "keine Einträge") + suffix)
-        return ". ".join(segments)[:1600]
+        return _format_voice_read(result, kind, action)
     title = _voice_title(command[2])
     op = str(uuid4())
     if action in ("create", "create_event"):
@@ -812,7 +915,11 @@ async def full_voice(execute, command):
         if action == "create_event":
             fields["start"] = _voice_day(command[4])
             if command[5] is not None:
-                fields.update(start_time=command[5], end_time=command[6], zone="Europe/Berlin")
+                fields.update(start_time=command[5], zone="Europe/Berlin")
+                if command[6] is not None:
+                    fields["end_time"] = command[6]
+                else:
+                    fields["open_end"] = True
         data = {"action": "create", "kind": kind, "operation_id": op,
                 "fields": fields, "visibility": command[3]}
     elif kind == "event":
@@ -866,17 +973,261 @@ async def full_voice(execute, command):
             data["done"] = action == "completion"
         elif action == "update":
             data["fields"] = _voice_fields(kind, command[3], command[4])
+    method, canonical = full_request(data)
+    if method != "POST":
+        raise FamilyUnavailable()
+    description = {"create": "Anlegen", "create_event": "Anlegen", "remove": "Löschen",
+                   "completion": "Erledigen", "reopen": "Wieder öffnen", "update": "Ändern",
+                   "cancel": "Vorkommen absagen", "restore": "Vorkommen wiederherstellen",
+                   "edit_occurrence": "Vorkommen ändern", "reset_occurrence": "Vorkommen zurücksetzen",
+                   "prepare": "Vorbereitungsaufgabe anlegen", "claim": "Übernehmen",
+                   "release": "Freigeben"}.get(action, action)
+    summary = f"{description}: {title}"
+    if kind == "event" and action in ("remove", "update"):
+        summary = "Gesamte Terminserie: " + summary
+    if data.get("visibility"):
+        summary += " (privat)" if data["visibility"] == "private" else " (gemeinsam)"
+    if data.get("occurrence_date"):
+        summary += ", Vorkommen " + data["occurrence_date"]
+    if canonical.get("fields"):
+        # Creation already names its new title; updates and preparation must
+        # display the replacement/new title as well as the existing target.
+        details = ", ".join(
+            f"{'Titel' if key == 'title' else key}: {value}"
+            for key, value in canonical["fields"].items()
+            if key != "title" or action not in ("create", "create_event")
+        )
+        if details:
+            summary += ", " + details
+    return {"payload": canonical, "summary": summary,
+            "speech": "Vorschlag: " + summary + ". Sag bestätigen, um ihn auszuführen, oder abbrechen."}
+
+
+def _model_write_summary(payload, target=None):
+    """Describe exactly the canonical operation, never a parallel summary."""
+    kind, action = payload["kind"], payload["action"]
+    label = {"event": "Termin", "task": "Aufgabe", "shopping": "Einkauf"}[kind]
+    if action == "create":
+        fields = payload["fields"]
+        title = _voice_title(fields["title"])
+        visibility = payload["visibility"]
+        labels = {"start": "Datum", "start_time": "Beginn", "end_time": "Ende",
+                  "zone": "Zeitzone", "due": "fällig", "quantity": "Menge"}
+        allowed = {"event": {"title", "start", "start_time", "end_time", "zone", "open_end"},
+                   "task": {"title", "due"}, "shopping": {"title", "quantity"}}[kind]
+        if set(fields) - allowed:
+            raise FamilyUnavailable()
+        details = []
+        for field in labels:
+            if field in fields:
+                details.append(labels[field] + ": " + _text(fields[field]))
+        if "open_end" in fields:
+            if fields["open_end"] is not True:
+                raise FamilyUnavailable()
+            details.append("Ende offen")
+        if kind == "event" and "start_time" not in fields:
+            details.append("ganztägig")
+        verb = "anlegen"
+    else:
+        if not isinstance(target, dict):
+            raise FamilyUnavailable()
+        title = _voice_title(target["title"])
+        visibility = target["visibility"]
+        details = []
+        if kind == "event":
+            if target.get("frequency") != "none":
+                raise FamilyUnavailable()
+            details.append("Datum: " + _date(target["start"]).isoformat())
+            if target.get("start_at"):
+                details.append("Beginn: " + _time(target["start_at"]))
+        elif kind == "task" and target.get("due"):
+            details.append("Fällig: " + _date(target["due"]).isoformat())
+        verb = "löschen" if action == "remove" else "als erledigt markieren"
+    if visibility not in ("private", "shared"):
+        raise FamilyUnavailable()
+    summary = f"{label} „{title}“ ({'privat' if visibility == 'private' else 'gemeinsam'})"
+    if details:
+        summary += ", " + ", ".join(details)
+    return summary + " " + verb
+
+
+def normalize_voice_proposal(candidate):
+    """Default voice reads to the narrower authorized projection.
+
+    The local model can explicitly request either private or all visible
+    entries. Omitted scope may never silently expose own private information.
+    A specified event or task date without a range means one day, not the next week.
+    This is structured contract normalization, not natural-language parsing.
+    """
+    if not isinstance(candidate, dict):
+        raise FamilyUnavailable()
+    result = dict(candidate)
+    intent = result.get("intent")
+    if intent in ("search", "day_plan"):
+        scope = result.get("visibility", "unspecified")
+        if scope in ("unspecified", "shared"):
+            result["visibility"] = "shared"
+        elif scope == "visible":
+            result["visibility"] = "unspecified"  # existing server visible contract
+        elif scope != "private":
+            raise FamilyUnavailable()
+    elif result.get("visibility") == "visible":
+        raise FamilyUnavailable()
+    if (intent in ("search", "remove", "completion") and result.get("kind") in ("event", "task")
+            and result.get("day") and "days" not in result):
+        result["days"] = 1
+    return result
+
+
+async def prepare_model_family_proposal(execute, candidate, *, today=None):
+    """Ask the authoritative Familienweber to validate the local model proposal.
+
+    No raw user utterance is parsed here. Reads use permitted projections;
+    writes are only prepared and returned to the native confirmation owner.
+    """
+    day = today or datetime.now(ZONE).date()
+    candidate = normalize_voice_proposal(candidate)
+    result = await execute({"action": "proposal", "schema_version": 1,
+                            "reference_day": day.isoformat(), "proposal": candidate})
+    if result.get("write_authorized") is not False or not isinstance(result.get("proposal"), dict):
+        raise FamilyUnavailable()
+    intent = result["proposal"]
+    mode = intent.get("mode")
+    if mode == "none":
+        return {"speech": _text(intent.get("reply") or "Keine Aktion vorgeschlagen.", 1600)}
+    if mode == "clarify":
+        return {"speech": _text(intent.get("clarification") or "Bitte genauer angeben.", 1600)}
+    if mode != "action":
+        raise FamilyUnavailable()
+    kind, action = intent.get("kind"), intent.get("action")
+    if (not isinstance(kind, str) or kind not in _KINDS
+            or action not in ("search", "day_plan", "create", "completion", "remove")
+            or action == "day_plan" and kind != "event"
+            or action == "completion" and kind == "event"):
+        raise FamilyUnavailable()
+    scope = intent.get("read_scope", "visible")
+    if scope not in ("visible", "shared", "private"):
+        raise FamilyUnavailable()
+    read_scope = "shared" if scope == "shared" else "visible"
+    # Bind the authoritative event projection to the structured request before
+    # looking up any title. A missing/wider/shifted window is not a fallback.
+    if kind == "event" and action in ("search", "day_plan", "remove"):
+        if candidate.get("intent") != action or candidate.get("kind") != kind:
+            raise FamilyUnavailable()
+        expected_day = (candidate.get("day") or day.isoformat()).strip()
+        expected_days = 1 if action == "day_plan" else candidate.get("days", 7)
+        if (intent.get("day") != expected_day or type(expected_days) is not int
+                or type(intent.get("days")) is not int or intent["days"] != expected_days):
+            raise FamilyUnavailable()
+        if expected_days not in (1, 7, 31):
+            return {"speech": "Bitte wähle einen, sieben oder 31 Tage."}
+        if action == "remove":
+            expected_scope = {"shared": "shared", "private": "private",
+                              "unspecified": "visible"}.get(candidate.get("visibility", "unspecified"))
+            if expected_scope != scope:
+                raise FamilyUnavailable()
+    if kind in ("task", "shopping") and action in ("search", "completion", "remove"):
+        if candidate.get("intent") != action or candidate.get("kind") != kind:
+            raise FamilyUnavailable()
+        expected_scope = {"shared": "shared", "private": "private",
+                          "unspecified": "visible"}.get(candidate.get("visibility", "unspecified"))
+        expected_day = (candidate.get("day") or "").strip()
+        expected_days = candidate.get("days", 7)
+        if (scope != expected_scope or intent.get("day", "") != expected_day
+                or kind == "shopping" and expected_day):
+            raise FamilyUnavailable()
+        if expected_day and (kind != "task" or type(expected_days) is not int
+                             or not 1 <= expected_days <= 31 or type(intent.get("days")) is not int
+                             or intent["days"] != expected_days
+                             or action != "search" and expected_days != 1):
+            raise FamilyUnavailable()
+    if action in ("search", "day_plan"):
+        expected_scope = {"shared": "shared", "private": "private", "unspecified": "visible"}.get(candidate.get("visibility"))
+        if expected_scope != scope:
+            raise FamilyUnavailable()
+        query = {"kind": kind, "action": action, "scope": read_scope}
+        if kind == "event":
+            query["from"] = expected_day
+            if action == "search":
+                query["days"] = expected_days
+        else:
+            query["status"] = "open"
+            if kind == "task" and expected_day:
+                query.update({"from": expected_day, "days": expected_days})
+        if action == "search" and intent.get("query"):
+            query["q"] = intent["query"]
+        response = await execute(query)
+        description = {"shared": "Gemeinsame Einträge", "private": "Eigene private Einträge",
+                       "visible": "Gemeinsame und eigene private Einträge"}[scope]
+        return {"speech": description + ". " + _format_voice_read(response, kind, action, private_only=scope == "private")}
+    if intent.get("needs_confirmation") is not True:
+        raise FamilyUnavailable()
+    payload = {"kind": kind, "action": action, "operation_id": str(uuid4())}
+    target = None
+    if action == "create":
+        payload.update(fields=intent["fields"], visibility=intent["visibility"])
+    elif action in ("completion", "remove"):
+        title = _voice_title(intent["query"])
+        if kind == "event":
+            if action != "remove":
+                raise FamilyUnavailable()
+            selected = await _voice_event_target(execute, title, expected_day, series=True,
+                                                 scope=scope, days=expected_days)
+            if selected is None or not selected[0]["owned"]:
+                return {"speech": "Kein eindeutiger eigener Termin. Nichts geändert."}
+            definition, _occurrence = selected
+            # A natural-language removal does not distinguish an occurrence,
+            # a suffix of a recurrence, or the entire definition. The existing
+            # explicit commands remain the safe path for series and occurrences.
+            if definition.get("frequency") != "none":
+                return {"speech": "Einzelvorkommen oder ganze Terminserie? Bitte nutze den eindeutigen Familiengewebe-Befehl. Nichts geändert."}
+            if ((scope == "private" and definition.get("visibility") != "private")
+                    or (scope == "shared" and definition.get("visibility") != "shared")):
+                return {"speech": "Die Sichtbarkeit ist nicht eindeutig. Nichts geändert."}
+            target = definition
+            payload.update(item_id=definition["id"], revision=definition["revision"])
+        else:
+            query = {"kind": kind, "action": "search", "q": title, "scope": read_scope}
+            if kind == "task" and expected_day:
+                query.update({"from": expected_day, "days": 1})
+            if action == "completion":
+                query["status"] = "open"
+            response = await execute(query)
+            rows = [row for row in response["items"] if row["title"].casefold() == title.casefold()
+                    and (scope != "private" or row.get("visibility") == "private")]
+            if response.get("truncated") is not False or len(rows) != 1:
+                return {"speech": "Kein eindeutiger Eintrag. Nichts geändert."}
+            row = rows[0]
+            if action == "remove" and not row.get("owned"):
+                return {"speech": "Dieser Eintrag gehört nicht zu deinem persönlichen Änderungsbereich."}
+            payload.update(item_id=row["id"], revision=row["revision"])
+            if action == "completion":
+                payload["done"] = True
+            target = row
+    else:
+        raise FamilyUnavailable()
+    method, canonical = full_request(payload)
+    if method != "POST":
+        raise FamilyUnavailable()
+    summary = _model_write_summary(canonical, target)
+    return {"speech": "Vorschlag: " + summary + ". Sag bestätigen, um ihn auszuführen, oder abbrechen.",
+            "payload": canonical, "summary": summary}
+
+
+async def execute_confirmed_family_proposal(execute, payload):
+    """The already bound exact operation, only after an authenticated user confirmation."""
     try:
-        result = await execute(data)
+        result = await execute(payload)
     except FullRejected:
         return "Familiengewebe hat die Änderung abgelehnt. Bitte den aktuellen Eintrag prüfen."
     if result.get("status") == "committed" or result.get("replayed") is True:
         return "Die Operation wurde registriert. Der aktuelle Eintrag ist nicht erneut bestätigt."
     if result.get("status") in ("unknown", "not_observed"):
-        return ("Änderung nicht sicher bestätigt. Bitte erst den Eintrag prüfen, nicht erneut anlegen. "
-                "Operations-ID: " + op)
-    if kind == "event" and action in ("remove", "update"):
-        return "Familiengewebe hat die Änderung der gesamten Terminserie bestätigt."
+        return ("Änderung nicht sicher bestätigt. Bitte erst den Eintrag prüfen, nicht erneut ausführen. "
+                "Operations-ID: " + payload["operation_id"])
+    # The canonical POST envelope does not distinguish a one-off definition
+    # from a recurring definition. The confirmed preview already states scope;
+    # the receipt proves the operation, not a series-specific assertion.
     return "Familiengewebe hat die Änderung bestätigt."
 
 

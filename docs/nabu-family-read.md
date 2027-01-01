@@ -146,8 +146,10 @@ zusätzlich die eindeutige Objekt-ID und gelesene Revision. Vorbereitung
 bindet die Termin-ID, dessen Revision, Titel, Vorlauf und die vom Termin geerbte Sichtbarkeit.
 Fachfeldregeln, Eigentum, Haushaltssichtbarkeit und Transaktionen bleiben
 ausschließlich beim Familiengewebe-Backend. Es gibt keinen lokalen
-Familien-Datenspeicher, keine Admin-Credentials, keinen beliebigen Ziel-URL,
-keine Weiterleitung an einen allgemeinen Modell- oder Webtool-Kontext.
+Familien-Datenspeicher, keine Admin-Credentials, keinen beliebigen Ziel-URL.
+Natürliche Sprache wird ausschließlich im freigegebenen lokalen Modellkontext
+verstanden; private Familienwerkzeuge und externe Werkzeuge werden nicht
+im selben Agenten-Gesprächskontext zugelassen.
 Bei unklarem Schreibausgang wird einmal der vorhandene Operationsstatus
 gelesen, der POST wird nicht wiederholt. Ein noch nicht beobachteter Beleg
 beweist keinen fehlgeschlagenen Schreibvorgang. Bei unklarem Ausgang nennt
@@ -155,13 +157,14 @@ NABU die Operations-ID; vor einer neuen Anlage den Eintrag prüfen.
 
 Der native lokale Assist-Pfad nutzt die bestehende HA-Konto- und
 Sitzungsprüfung, freigegebene Pipeline, lokale STT und gegebenenfalls Piper.
-Geteilte Satelliten bleiben ausgeschlossen. Explizite Befehlsformen:
+Geteilte Satelliten bleiben ausgeschlossen. Die nachfolgenden explizit mit
+„Familiengewebe“ eingeleiteten strukturierten Altbefehle bleiben für erweiterte
+Operationen verfügbar. Alle Schreibbefehle erzeugen nur Vorschläge:
 
 - Familiengewebe Tagesplan morgen
 - Familiengewebe Termine
 - Familiengewebe Aufgaben
 - Familiengewebe Einkaufsliste
-- Setze Milch auf unsere Einkaufsliste
 - Familiengewebe private Aufgabe anlegen Fahrrad prüfen
 - Familiengewebe gemeinsamen Termin anlegen Werkstatt am 2026-12-13 von 10:00 bis 11:00
 - Familiengewebe Aufgabe Fahrrad prüfen erledigen
@@ -179,12 +182,89 @@ Bei Befehlen mit „ganze Terminserie“ und „Suchdatum“ wird ab dem Suchdat
 in der begrenzten Kalenderprojektion nach einer eindeutigen Definition gesucht.
 Die Änderung betrifft ausdrücklich die gesamte Serie, nicht nur künftige
 Vorkommen. „Ab Datum“ wird nicht als Serienänderung interpretiert.
-Unmarkierte Alltagssätze werden nur für freigegebene lokale Vollassistenz-
-Konten und Pipelines übernommen. Wiederherstellen und Zurücksetzen
-verwenden das ursprüngliche Vorkommensdatum. Ohne sichtbare eindeutige Serie
-ist die strukturierte Serviceoberfläche mit exakter ID erforderlich.
-Freie mehrdeutige natürliche Sprache und akustische Erkennung sind nicht
-allein durch diese expliziten Grammatikformen abgenommen.
+Wiederherstellen und Zurücksetzen verwenden das ursprüngliche Vorkommensdatum.
+Ohne sichtbare eindeutige Serie ist die strukturierte Serviceoberfläche mit
+exakter ID erforderlich.
+
+### Freie Alltagssprache: ein lokales Modell und gemeinsamer Vorschlagsvertrag
+
+Die bisherige natürliche Regex-Grammatik und der doppelte Slot-Filler sind
+entfernt. Nur in einer ausdrücklich zugelassenen persönlichen lokalen
+Assist-Pipeline steht dem vorhandenen Ollama-Modell das Werkzeug
+`nabu_web__family_propose` zur Verfügung. Kein zusätzlicher Interpretations-
+Modellaufruf vor dem normalen NABU-Gespräch. Es ist an HA-Benutzer, Pipeline,
+Sitzung und lokale Agentenidentität gebunden; ein geteiltes Mikrofon oder eine
+nicht authentisierte Sitzung erhält keine private Familienverarbeitung.
+
+Das Werkzeug schickt ausschließlich den strukturierten Modellvorschlag an
+den bereits existierenden authentisierten Familienweber-Endpunkt:
+`POST /api/v1/calendar-assistant/`, `action=proposal`, `schema_version=1`,
+`reference_day`, `proposal`. Derselbe fachliche Vorschlagsvalidator wie im
+Familienbutler liefert die typisierte Antwort mit
+`write_authorized=false`. Dieser Request verändert keinen Familienbestand und
+erstellt keinen Operationsbeleg. Bei einem älteren oder nicht erreichbaren
+Server wird nicht auf die frühere natürliche Schreibgrammatik zurückgefallen.
+**Integrationsreihenfolge:** Zuerst muss Familiengewebe PR #88 mit dem
+Vorschlagsvertrag geprüft und tatsächlich serverseitig verfügbar sein; erst
+danach kann NABU PR #31 mit der freien Sprache aktiviert werden.
+
+Suchen bleiben reine Leseoperationen. Der private Sprachzugang nutzt ohne
+explizite Sichtbarkeitswahl nur die gemeinsamen Einträge; eigene private oder
+alle sichtbaren Einträge brauchen einen ausdrücklich gewählten Vorschlag.
+Ein ausdrücklich angegebener Tag für Termine oder Aufgaben ohne Zeitraum
+bedeutet genau diesen Tag, nicht still eine Woche oder alle offenen Aufgaben.
+Der Aufgabenfilter (`from`, `days`) gilt serverseitig vor der Trefferbegrenzung;
+ohne Datum bleibt die Aufgabenliste unverändert. Datierte Aufgabenänderungen
+suchen genau den angegebenen Fälligkeitstag; datierte Einkäufe erfordern eine
+Rückfrage. Abweichende Serverprojektionen werden abgewiesen.
+Die Antwort kennzeichnet die tatsächlich verwendete Sichtbarkeit. Schreibvorschläge werden anhand des vorhandenen Mitglieder-
+Zugangs, eines eindeutigen Ziels, Revision und Operations-ID vorbereitet;
+erst nach **einem getrennten, exakt gesprochenen „bestätigen“** im selben Konto,
+derselben Pipeline und derselben Unterhaltung, innerhalb von 60 Sekunden, wird
+genau dieser gebundene Payload ausgeführt. Nur die unmittelbar nächste Äußerung
+dieser Sitzung ist zur Bestätigung berechtigt; jede andere Äußerung verwirft
+den Vorschlag. „abbrechen“ oder „nein“ meldet die Verwerfung. Modelle dürfen
+nicht selbst bestätigen. Die Vorschau wird aus dem kanonischen Payload bzw.
+dem tatsächlich aufgelösten Ziel erzeugt, nicht aus einem separaten
+Zusammenfassungstext. Natürlichsprachliche Löschung einer Terminserie ist
+nicht möglich: Für die ganze Serie bzw. ein einzelnes Vorkommen gibt es die
+bereits vorhandenen expliziten Befehle. Ein ausdrücklich mit Familiengewebe
+begonnener, nicht unterstützter Befehl wird nicht an das Modell weitergereicht. Bei TTS wird die kanonische
+Vorschau aus dem Vorbereitungsergebnis gesprochen. Text-only muss die
+kanonische Vorschau nachweislich exakt darstellen, sonst bleibt die Aktion
+unzulässig. Die temporäre Bestätigung nutzt den vorhandenen Sitzungsstore,
+keine zweite dauerhafte Aufgabenliste. Native fest benannte Leseabfragen und
+der strukturierte `family_assist`-Dienst bleiben erhalten.
+
+Die Tests für den Transportvertrag, die Einmaligkeit/Widerruflichkeit der
+Bestätigung, die zugelassene Pipeline und die Kontextgrenzen ersetzen keine
+unabhängige Produktionsabnahme des lokalen Modellverständnisses. Die früheren
+natürlichsprachlichen Negations-/Mehrdeutigkeitsbeispiele werden im
+Familiengewebe gegen das reale gemeinsame Qwen-Modell geprüft. Nicht erneut
+erfolgreich getestete Mikrofon-/TTS- und Modelldialoge bleiben offen.
+
+Lokaler Nachweis mit echter HA-Version 2026.12.2, zwei isolierten Prozessen
+und künstlichen Mitgliederdaten: authentisierte Familienservices, neue
+FamilyProposal-Registrierung, Fremdkonto-, externe und doppelte Aufrufe
+abgewiesen; ausschließlich read-only Vorschau (Job `150adb9988e5`, Receipt
+`03c43b9924904399b55fef3eeb178314553e3233834f07013ba3225f75ac58b2`).
+Der echte TLS-Test auf dem Host bestand separat (Job `aef04d64baf6`,
+8 Tests, da das vorhandene HA-Docker-Image kein openssl enthält).
+
+Echter lokaler Modelltest mit dem vorhandenen NABU-Publikprompt und dem
+exakten AST-Schema des Familienwerkzeugs (Qwen-Digest
+`b6568abff17dd9045931cc29ca50fce45ab372ab55656961b0bd328b6068ba72`,
+`think=true`, 16384 Kontext): zunächst 9/10, da „gemeinsame Termine morgen“
+ohne Sichtbarkeit und Zeitraum vorgeschlagen wurden (Job `df67c8b149c8`).
+Nach der engeren Standardprojektion und Werkzeugbeschreibung bestanden
+12/12 effektive Fälle, einschließlich gemeinsamer, privater und gesamter Sicht,
+Datum, Erstellung und Nicht-Aufträgen (Job `e54b022549b1`, Receipt
+`4c11e595e13d0aebe6bc559304df9c01ec638e2ece1ad42a23a575cdcef9f40e`).
+Beim unvollständigen widersprüchlichen Sichtbarkeitswunsch wählte das Modell
+zunächst einen gemeinsamen Vorschlag; der Validator forderte fehlende Angaben
+an. Das ist keine Garantie für vollständige semantische Erkennung. Die Probe
+führt keine Werkzeuge aus, enthält keine privaten Daten und ersetzt nicht die
+persönliche Geräte-/TTS-Abnahme.
 
 Aktive Konfiguration, kontoübergreifende Negativtests am realen privaten
 Endpunkt sowie eine tatsächlich gehörte Sprachantwort und ein fachlicher
