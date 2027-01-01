@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from functools import wraps
+from importlib import import_module
 import asyncio
 import inspect
 import logging
@@ -478,6 +479,22 @@ async def _semantic_briefing(model, evidence):
     return _excerpt(message["content"], BRIEFING_MAX_SPEECH)
 
 
+def publish_family_model_result(result, *, hass, text, conversation_id, context,
+                                agent_id, device_id, satellite_id):
+    """Finalize only the exact authorized turn, before HA serializes its result."""
+    access = FAMILY_MODEL_CONTEXT.get()
+    if (access is not None and not access.get("published")
+            and access.get("prepared") and access["hass"] is hass
+            and access.get("context") is context and access.get("text") == text
+            and access["owner"] == context.user_id
+            and access["conversation_id"] == conversation_id
+            and result.conversation_id == conversation_id
+            and agent_id == LOCAL_MEMORY_AGENT
+            and access.get("device_id") == device_id and satellite_id is None):
+        access["publish"](result)
+    return result
+
+
 def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False,
                            forget_named=None):
     """Intercept explicit private recall or named deletion before the agent log.
@@ -494,6 +511,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineEventType
         from homeassistant.components.conversation import ConversationResult
         from homeassistant.components.conversation.chat_log import current_chat_log
+        conversation_api = import_module("homeassistant.components.conversation")
         from homeassistant.helpers.chat_session import async_get_chat_session
         from homeassistant.helpers.intent import IntentResponse
 
@@ -557,33 +575,60 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
             if not personal_family:
                 return await original(self, intent_input, conversation_id,
                                       conversation_extra_system_prompt)
+            # Reuse the already installed native conversation-result hook.
+            # If it is unavailable, do not expose the family proposal tool.
+            if getattr(getattr(conversation_api, "async_converse", None),
+                       "_nabu_family_result_hass", None) is not hass:
+                return await original(self, intent_input, conversation_id,
+                                      conversation_extra_system_prompt)
+
             async def execute_model_proposal(data):
                 return await full[1](owner, data)
-            access = {
-                "hass": hass, "owner": owner, "pipeline": host.pipeline.id,
-                "conversation_id": conversation_id, "execute": execute_model_proposal,
-                "reference_day": datetime.now(ZoneInfo("Europe/Berlin")).date(),
-            }
-            token = FAMILY_MODEL_CONTEXT.set(access)
-            try:
-                result = await original(self, intent_input, conversation_id,
-                                        conversation_extra_system_prompt)
-                prepared = access.get("prepared")
-                if not prepared:
-                    return result
-                # For TTS the existing pipeline consumes the returned speech.
-                # A text-only result must already carry the exact preview before
-                # admission, since the model's emitted event may be visible.
-                if (host.end_stage == "intent" and
-                        (not isinstance(result, tuple) or not result or result[0] != prepared["speech"])):
-                    return "Der Vorschlag wurde nicht eindeutig dargestellt. Bitte erneut versuchen.", False
+
+            def publish(result):
+                prepared = access["prepared"]
+                response = IntentResponse(language=host.pipeline.conversation_language)
+                response.async_set_speech(prepared["speech"])
                 family_confirmations.bind_operation(
                     owner=owner, pipeline=host.pipeline.id,
                     conversation_id=conversation_id, payload=prepared["payload"],
                     summary=prepared["summary"],
                 )
-                return prepared["speech"], True
+                result.response = response
+                result.continue_conversation = True
+                access["published"] = True
+
+            access = {
+                "hass": hass, "owner": owner, "pipeline": host.pipeline.id,
+                "conversation_id": conversation_id, "execute": execute_model_proposal,
+                "context": host.context, "text": intent_input, "device_id": host.device_id,
+                "publish": publish,
+                "reference_day": datetime.now(ZoneInfo("Europe/Berlin")).date(),
+            }
+            token = FAMILY_MODEL_CONTEXT.set(access)
+            # Do not let streamed model paraphrases reach TTS before the
+            # canonical proposal result is ready. Restore the native stream
+            # for the ordinary non-streamed TTS stage of this same run.
+            stream = getattr(self, "tts_stream", None)
+            if stream is not None:
+                self.tts_stream = None
+            completed = False
+            try:
+                result = await original(self, intent_input, conversation_id,
+                                        conversation_extra_system_prompt)
+                prepared = access.get("prepared")
+                if prepared and (not access.get("published")
+                        or not isinstance(result, tuple) or not result
+                        or result[0] != prepared["speech"]):
+                    return "Der Vorschlag wurde nicht eindeutig dargestellt. Bitte erneut versuchen.", False
+                completed = True
+                return result
             finally:
+                if not completed:
+                    family_confirmations.clear(owner=owner, pipeline=host.pipeline.id,
+                                               conversation_id=conversation_id)
+                if stream is not None:
+                    self.tts_stream = stream
                 FAMILY_MODEL_CONTEXT.reset(token)
 
         # A recognized private command never falls through to the model,
@@ -678,10 +723,21 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         response.async_set_speech(speech)
         result = ConversationResult(response=response, conversation_id=conversation_id,
                                     continue_conversation=continue_conversation)
-        host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
-            "processed_locally": True, "intent_output": result.as_dict(),
-        }))
-        return speech, continue_conversation
+        # HA's second processor return value is the satellite-area
+        # acknowledgement flag, not continuation. Use HA's native agent state.
+        self._conversation_data.continue_conversation_agent = (
+            LOCAL_MEMORY_AGENT if continue_conversation else None)
+        try:
+            host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
+                "processed_locally": True, "intent_output": result.as_dict(),
+            }))
+        except BaseException:
+            if continue_conversation:
+                family_confirmations.clear(owner=owner, pipeline=host.pipeline.id,
+                                           conversation_id=conversation_id)
+                self._conversation_data.continue_conversation_agent = None
+            raise
+        return speech, False
 
     recognize_intent._nabu_private_recall = True
     recognize_intent._nabu_recall_hass = hass

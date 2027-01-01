@@ -481,6 +481,7 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
                          agent=memory.LOCAL_MEMORY_AGENT, stt=memory.LOCAL_MEMORY_STT,
                          device=None):
             proc = Processor()
+            proc._conversation_data = types.SimpleNamespace(continue_conversation_agent=None)
             proc.host = types.SimpleNamespace(
                 hass=hass, context=types.SimpleNamespace(user_id=owner), satellite_id=satellite,
                 device_id=device, end_stage=end, process_event=events.append,

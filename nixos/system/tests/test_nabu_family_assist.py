@@ -558,6 +558,26 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Nichts geändert", await confirmed_voice(ambiguous, command))
                     ambiguous.assert_awaited_once()
 
+    async def test_explicit_preview_includes_replacement_and_preparation_titles(self):
+        execute = AsyncMock(return_value={"items": [row(title="Milch")], "truncated": False})
+        proposed = await family.full_voice(execute, family.native_full_query(
+            "Familiengewebe Einkauf Milch ändern Titel Brot"))
+        self.assertEqual(proposed["payload"]["fields"], {"title": "Brot"})
+        self.assertIn("Brot", proposed["speech"])
+        execute.assert_awaited_once()
+        day = "2026-12-13"
+        event = {"event_id": ITEM, "title": "Werkstatt", "revision": 3,
+                 "occurrence_date": day, "start": day}
+        definition = {"id": ITEM, "title": "Werkstatt", "revision": 3,
+                      "owned": True, "visibility": "private", "start": day}
+        execute = AsyncMock(side_effect=[{"events": {"items": [event], "truncated": False}},
+                                         {"event": definition}])
+        proposed = await family.full_voice(execute, family.native_full_query(
+            "Familiengewebe Termin Werkstatt am 2026-12-13 vorbereiten 2 Tage vorher Werkzeug holen"))
+        self.assertEqual(proposed["payload"]["fields"], {"title": "Werkzeug holen", "lead_days": 2})
+        self.assertIn("Werkzeug holen", proposed["speech"])
+        self.assertEqual(execute.await_count, 2)
+
     async def test_list_edit_and_no_multi_command(self):
         execute = AsyncMock(side_effect=[{"items": [row()], "truncated": False}, {"operation_id": OP}])
         self.assertEqual("Familiengewebe hat die Änderung bestätigt.", await confirmed_voice(execute, family.native_full_query(
@@ -605,21 +625,38 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         operation = AsyncMock(return_value={"operation_id": OP})
         hass = types.SimpleNamespace(data={family.FAMILY_READ: (policy, AsyncMock()),
                                           family.FAMILY_ASSIST: (policy, operation)})
-        delegated, events = [], []
+        delegated, events, processors = [], [], []
         session_owner = "alice"
         active_log = None
         class Processor:
             async def recognize_intent(self, intent_input, conversation_id, conversation_extra_system_prompt):
                 delegated.append(intent_input)
                 access = family.FAMILY_MODEL_CONTEXT.get()
-                if access and intent_input == "Modellvorschlag vorbereiten":
+                if access and intent_input in ("Modellvorschlag vorbereiten", "Fremder Modellvorschlag"):
+                    if self.tts_stream is not None:
+                        raise AssertionError("model streaming must not precede the canonical result")
                     access["prepared"] = {
                         "payload": {"kind": "shopping", "action": "create", "operation_id": OP,
                                     "visibility": "private", "fields": {"title": "Brot"}},
                         "summary": "Privater Einkauf Brot anlegen",
                         "speech": "Vorschlag: privater Einkauf Brot. Sag bestätigen.",
                     }
-                    return "Modelltext ohne sichere Vorschau", False
+                    response = Response(language="de")
+                    response.async_set_speech("Modelltext ohne sichere Vorschau")
+                    result = Result(response, conversation_id)
+                    # Emulate upstream HA: converse returns its result before
+                    # the processor publishes INTENT_END and extracts speech.
+                    result = memory.publish_family_model_result(
+                        result, hass=hass, text=intent_input,
+                        conversation_id=conversation_id,
+                        context=(self.host.context if intent_input != "Fremder Modellvorschlag"
+                                 else types.SimpleNamespace(user_id="bob")),
+                        agent_id=self.host.pipeline.conversation_engine,
+                        device_id=self.host.device_id, satellite_id=self.host.satellite_id)
+                    if result.continue_conversation:
+                        self._conversation_data.continue_conversation_agent = self.host.pipeline.conversation_engine
+                    self.host.process_event(("intent-end", {"intent_output": result.as_dict()}))
+                    return result.response.speech, False
                 return "ordinary", False
         @contextmanager
         def session(hass_obj, conversation_id, *, context):
@@ -630,6 +667,7 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         class Result:
             def __init__(self, response, conversation_id, continue_conversation=False):
                 self.response = response
+                self.conversation_id = conversation_id
                 self.continue_conversation = continue_conversation
             def as_dict(self):
                 return {"speech": self.response.speech,
@@ -640,7 +678,8 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
             "homeassistant.components.assist_pipeline.models": types.SimpleNamespace(
                 PipelineEvent=lambda kind, data: (kind, data),
                 PipelineEventType=types.SimpleNamespace(INTENT_START="intent-start", INTENT_END="intent-end")),
-            "homeassistant.components.conversation": types.SimpleNamespace(ConversationResult=Result),
+            "homeassistant.components.conversation": types.SimpleNamespace(
+                ConversationResult=Result, async_converse=types.SimpleNamespace(_nabu_family_result_hass=hass)),
             "homeassistant.components.conversation.chat_log": types.SimpleNamespace(
                 current_chat_log=types.SimpleNamespace(get=lambda: active_log)),
             "homeassistant.helpers.chat_session": types.SimpleNamespace(async_get_chat_session=session),
@@ -652,6 +691,9 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
                          stt=memory.LOCAL_MEMORY_STT, agent=memory.LOCAL_MEMORY_AGENT, device=None,
                          phrase="Familiengewebe gemeinsame Einkauf anlegen Milch", end_stage="tts"):
             proc = Processor()
+            proc._conversation_data = types.SimpleNamespace(continue_conversation_agent=None)
+            proc.tts_stream = object()
+            processors.append(proc)
             proc.host = types.SimpleNamespace(hass=hass, context=types.SimpleNamespace(user_id=owner),
                 satellite_id=satellite, device_id=device, end_stage=end_stage, process_event=events.append,
                 pipeline=types.SimpleNamespace(id=pipeline, tts_engine=tts, stt_engine=stt,
@@ -671,8 +713,9 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"homeassistant.helpers": types.SimpleNamespace(entity_registry=registry)}):
             self.assertNotIn("bestätigt", (await invoke(device="shared"))[0])
         operation.assert_not_awaited()
-        speech, cont = await invoke()
-        self.assertTrue(cont)
+        speech, satellite_ack = await invoke()
+        self.assertFalse(satellite_ack)
+        self.assertEqual(processors[-1]._conversation_data.continue_conversation_agent, memory.LOCAL_MEMORY_AGENT)
         self.assertIn("Vorschlag:", speech)
         self.assertTrue(events[-1][1]["intent_output"]["continue_conversation"])
         operation.assert_not_awaited()
@@ -685,6 +728,7 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         operation.assert_awaited_once()
         self.assertEqual(events[-2][1]["engine"], family.FAMILY_FULL_ENGINE)
         self.assertFalse(events[-1][1]["intent_output"]["continue_conversation"])
+        self.assertIsNone(processors[-1]._conversation_data.continue_conversation_agent)
         self.assertEqual(operation.await_args.args[1]["fields"], {"title": "Milch"})
         self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen"))
         self.assertEqual(operation.await_count, 1)
@@ -713,22 +757,97 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         # returned for TTS and no action is sent until the next user turn.
         self.assertEqual(("ordinary", False), await invoke(owner="bob", phrase="Modellvorschlag vorbereiten"))
         self.assertEqual(operation.await_count, 1)
-        self.assertEqual(("Vorschlag: privater Einkauf Brot. Sag bestätigen.", True),
-                         await invoke(phrase="Modellvorschlag vorbereiten"))
+        proposal = await invoke(phrase="Modellvorschlag vorbereiten")
+        self.assertEqual(events[-1][1]["intent_output"]["speech"],
+                         "Vorschlag: privater Einkauf Brot. Sag bestätigen.")
+        self.assertTrue(events[-1][1]["intent_output"]["continue_conversation"])
+        self.assertEqual(proposal, ("Vorschlag: privater Einkauf Brot. Sag bestätigen.", False))
+        self.assertIsNotNone(processors[-1].tts_stream)
+        self.assertEqual(processors[-1]._conversation_data.continue_conversation_agent, memory.LOCAL_MEMORY_AGENT)
         self.assertEqual(operation.await_count, 1)
         self.assertEqual(("ordinary", False), await invoke(phrase="Wie spät ist es?"))
         self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen"))
         self.assertEqual(operation.await_count, 1)
-        self.assertEqual(("Vorschlag: privater Einkauf Brot. Sag bestätigen.", True),
+        self.assertEqual(("Vorschlag: privater Einkauf Brot. Sag bestätigen.", False),
                          await invoke(phrase="Modellvorschlag vorbereiten"))
         self.assertEqual("Familiengewebe hat die Änderung bestätigt.", (await invoke(phrase="bestätigen"))[0])
         self.assertEqual(operation.await_count, 2)
         self.assertEqual(operation.await_args.args[1]["fields"], {"title": "Brot"})
-        # An unverified displayed text preview must not admit confirmation.
+        # Text-only clients receive the same canonical result and may confirm.
         result = await invoke(phrase="Modellvorschlag vorbereiten", end_stage="intent")
-        self.assertIn("nicht eindeutig dargestellt", result[0])
-        self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen", end_stage="intent"))
+        self.assertEqual(result, ("Vorschlag: privater Einkauf Brot. Sag bestätigen.", False))
+        self.assertEqual(events[-1][1]["intent_output"]["speech"], result[0])
+        self.assertTrue(events[-1][1]["intent_output"]["continue_conversation"])
         self.assertEqual(operation.await_count, 2)
+        self.assertEqual("Familiengewebe hat die Änderung bestätigt.",
+                         (await invoke(phrase="bestätigen", end_stage="intent"))[0])
+        self.assertEqual(operation.await_count, 3)
+        # A foreign result or unavailable pre-publication hook cannot arm a write.
+        self.assertIn("nicht eindeutig dargestellt", (await invoke(phrase="Fremder Modellvorschlag"))[0])
+        self.assertFalse(events[-1][1]["intent_output"]["continue_conversation"])
+        self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen"))
+        modules["homeassistant.components.conversation"].async_converse._nabu_family_result_hass = None
+        self.assertEqual(("ordinary", False), await invoke(phrase="Modellvorschlag vorbereiten"))
+        self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen"))
+        self.assertEqual(operation.await_count, 3)
+
+    async def test_real_ha_converse_hook_publishes_only_exact_family_result(self):
+        try:
+            from homeassistant.components import conversation
+            from homeassistant.components.assist_pipeline import default_pipeline
+            from homeassistant.const import __version__ as version
+            from homeassistant.helpers.intent import IntentResponse
+        except ImportError:
+            self.skipTest("requires real Home Assistant runtime")
+        if version != memory.SUPPORTED_HA_VERSION:
+            self.skipTest("requires pinned Home Assistant runtime")
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+            native = importlib.import_module("nabu")
+            native_family = importlib.import_module("nabu.family_read")
+        hass = object()
+        context = types.SimpleNamespace(user_id="alice")
+
+        async def original(hass, text, conversation_id, context, language=None, agent_id=None,
+                           device_id=None, satellite_id=None, extra_system_prompt=None):
+            response = IntentResponse(language="de")
+            response.async_set_speech("Modelltext")
+            return conversation.ConversationResult(response, conversation_id)
+
+        processor = default_pipeline._DefaultPipelineProcessor
+        with patch.object(conversation, "async_converse", original), \
+                patch.object(processor, "recognize_intent", processor.recognize_intent), \
+                patch.object(processor, "_speech_to_text_stream", processor._speech_to_text_stream):
+            self.assertTrue(native.register_native_dialogue_mode(hass))
+            self.assertIs(conversation.async_converse._nabu_family_result_hass, hass)
+            access = {"hass": hass, "owner": "alice", "conversation_id": "session",
+                      "context": context, "text": "Brot notieren", "device_id": "phone",
+                      "prepared": {"speech": "Kanonischer Vorschlag"}}
+            def publish(result):
+                result.response.async_set_speech(access["prepared"]["speech"])
+                result.continue_conversation = True
+                access["published"] = True
+            access["publish"] = publish
+            token = native_family.FAMILY_MODEL_CONTEXT.set(access)
+            try:
+                wrong = await conversation.async_converse(
+                    hass, "Brot notieren", "session", types.SimpleNamespace(user_id="bob"),
+                    "de", memory.LOCAL_MEMORY_AGENT, "phone", None)
+                self.assertFalse(wrong.continue_conversation)
+                self.assertNotIn("published", access)
+                result = await conversation.async_converse(
+                    hass, "Brot notieren", "session", context,
+                    "de", memory.LOCAL_MEMORY_AGENT, "phone", None)
+                self.assertTrue(result.as_dict()["continue_conversation"])
+                self.assertEqual(result.as_dict()["response"]["speech"]["plain"]["speech"],
+                                 "Kanonischer Vorschlag")
+                self.assertTrue(access["published"])
+            finally:
+                native_family.FAMILY_MODEL_CONTEXT.reset(token)
+            result = await conversation.async_converse(
+                hass, "Andere Frage", "session", context,
+                "de", memory.LOCAL_MEMORY_AGENT, "phone", None)
+            self.assertFalse(result.continue_conversation)
+            self.assertEqual(result.response.speech["plain"]["speech"], "Modelltext")
 
     def test_bound_confirmation_store_expiry_and_exact_session(self):
         store = family.FamilyConfirmationStore()

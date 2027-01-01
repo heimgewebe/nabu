@@ -989,8 +989,14 @@ async def full_voice(execute, command):
         summary += " (privat)" if data["visibility"] == "private" else " (gemeinsam)"
     if data.get("occurrence_date"):
         summary += ", Vorkommen " + data["occurrence_date"]
-    if data.get("fields"):
-        details = ", ".join(f"{key}: {value}" for key, value in data["fields"].items() if key != "title")
+    if canonical.get("fields"):
+        # Creation already names its new title; updates and preparation must
+        # display the replacement/new title as well as the existing target.
+        details = ", ".join(
+            f"{'Titel' if key == 'title' else key}: {value}"
+            for key, value in canonical["fields"].items()
+            if key != "title" or action not in ("create", "create_event")
+        )
         if details:
             summary += ", " + details
     return {"payload": canonical, "summary": summary,
