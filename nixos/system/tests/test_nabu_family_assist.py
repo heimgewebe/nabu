@@ -194,6 +194,8 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
             "mode": "action", "kind": "event", "action": "remove", "query": "Arzt",
             "day": day, "days": 1, "read_scope": "private", "summary": "Arzt löschen",
             "needs_confirmation": True}}
+        candidate = {"intent": "remove", "kind": "event", "day": day, "visibility": "private",
+                     "title": "Arzt", "reply": ""}
         event = {"event_id": ITEM, "title": "Arzt", "revision": 3,
                  "occurrence_date": day, "start": day, "visibility": "private"}
         definition = {"id": ITEM, "title": "Arzt", "revision": 3, "owned": True,
@@ -201,12 +203,12 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         for extra in ({}, {"frequency": "weekly"}):
             execute = AsyncMock(side_effect=[proposal, {"events": {"items": [event], "truncated": False}},
                                              {"event": definition | extra}])
-            refused = await family.prepare_model_family_proposal(execute, {})
+            refused = await family.prepare_model_family_proposal(execute, candidate)
             self.assertNotIn("payload", refused)
             self.assertEqual(execute.await_args_list[1].args[0]["days"], 1)
         execute = AsyncMock(side_effect=[proposal, {"events": {"items": [event], "truncated": False}},
                                          {"event": definition | {"frequency": "none"}}])
-        prepared = await family.prepare_model_family_proposal(execute, {})
+        prepared = await family.prepare_model_family_proposal(execute, candidate)
         self.assertIn("privat", prepared["speech"])
         self.assertIn(day, prepared["speech"])
         self.assertNotIn(" ab ", prepared["speech"])
@@ -239,6 +241,42 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
             **preview["proposal"], "read_scope": "visible"}})
         with self.assertRaises(family.FamilyUnavailable):
             await family.prepare_model_family_proposal(execute, candidate)
+        execute.assert_awaited_once()
+
+    async def test_event_window_projection_cannot_widen_or_shift(self):
+        day = "2027-01-03"
+        for action in ("search", "remove"):
+            for days in (1, 7, 31):
+                candidate = {"intent": action, "kind": "event", "day": day, "days": days,
+                             "visibility": "private", "title": "Arzt", "reply": ""}
+                expected = {"mode": "action", "kind": "event", "action": action,
+                            "day": day, "days": days, "read_scope": "private",
+                            "query": "Arzt", "needs_confirmation": action == "remove"}
+                # Correct projections preserve legitimate requests, not only refuse bad ones.
+                execute = AsyncMock(side_effect=[
+                    {"write_authorized": False, "proposal": expected},
+                    {"events": {"items": [], "truncated": False}}])
+                await family.prepare_model_family_proposal(execute, candidate)
+                self.assertEqual(execute.await_args_list[1].args[0]["from"], day)
+                self.assertEqual(execute.await_args_list[1].args[0]["days"], days)
+                variants = [expected | {"read_scope": "visible"},
+                            {k: v for k, v in expected.items() if k != "days"},
+                            {k: v for k, v in expected.items() if k != "day"},
+                            expected | {"day": "2027-01-04"},
+                            expected | {"days": 31 if days != 31 else 7},
+                            expected | {"days": True}]
+                for invalid in variants:
+                    with self.subTest(action=action, days=days, invalid=invalid):
+                        execute = AsyncMock(return_value={"write_authorized": False, "proposal": invalid})
+                        with self.assertRaises(family.FamilyUnavailable):
+                            await family.prepare_model_family_proposal(execute, candidate)
+                        execute.assert_awaited_once()
+
+    async def test_single_event_commit_does_not_claim_series(self):
+        execute = AsyncMock(return_value={"operation_id": OP})
+        speech = await family.execute_confirmed_family_proposal(
+            execute, mutation(kind="event", action="remove"))
+        self.assertEqual(speech, "Familiengewebe hat die Änderung bestätigt.")
         execute.assert_awaited_once()
 
     async def test_bound_write_and_uncertain_outcome(self):
@@ -402,8 +440,7 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                 execute = AsyncMock(side_effect=[{"events": {"items": [event], "truncated": False}},
                                                  {"event": definition}, {"operation_id": OP}])
                 speech = await confirmed_voice(execute, family.native_full_query(phrase))
-                self.assertEqual(speech, "Familiengewebe hat die Änderung der gesamten Terminserie bestätigt."
-                                 if action in ("remove", "update") else "Familiengewebe hat die Änderung bestätigt.")
+                self.assertEqual(speech, "Familiengewebe hat die Änderung bestätigt.")
                 data = execute.await_args.args[0]
                 self.assertEqual(data["action"], action)
                 self.assertEqual(data["revision"], 3)

@@ -1082,19 +1082,32 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
     if scope not in ("visible", "shared", "private"):
         raise FamilyUnavailable()
     read_scope = "shared" if scope == "shared" else "visible"
+    # Bind the authoritative event projection to the structured request before
+    # looking up any title. A missing/wider/shifted window is not a fallback.
+    if kind == "event" and action in ("search", "day_plan", "remove"):
+        if candidate.get("intent") != action or candidate.get("kind") != kind:
+            raise FamilyUnavailable()
+        expected_day = (candidate.get("day") or day.isoformat()).strip()
+        expected_days = 1 if action == "day_plan" else candidate.get("days", 7)
+        if (intent.get("day") != expected_day or type(expected_days) is not int
+                or type(intent.get("days")) is not int or intent["days"] != expected_days):
+            raise FamilyUnavailable()
+        if expected_days not in (1, 7, 31):
+            return {"speech": "Bitte wähle einen, sieben oder 31 Tage."}
+        if action == "remove":
+            expected_scope = {"shared": "shared", "private": "private",
+                              "unspecified": "visible"}.get(candidate.get("visibility", "unspecified"))
+            if expected_scope != scope:
+                raise FamilyUnavailable()
     if action in ("search", "day_plan"):
         expected_scope = {"shared": "shared", "private": "private", "unspecified": "visible"}.get(candidate.get("visibility"))
         if expected_scope != scope:
             raise FamilyUnavailable()
         query = {"kind": kind, "action": action, "scope": read_scope}
         if kind == "event":
-            if intent.get("day"):
-                query["from"] = intent["day"]
+            query["from"] = expected_day
             if action == "search":
-                days = intent.get("days", 7)
-                if days not in (1, 7, 31):
-                    return {"speech": "Bitte wähle einen, sieben oder 31 Tage."}
-                query["days"] = days
+                query["days"] = expected_days
         else:
             query["status"] = "open"
         if action == "search" and intent.get("query"):
@@ -1114,11 +1127,8 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
         if kind == "event":
             if action != "remove":
                 raise FamilyUnavailable()
-            days = intent.get("days", 7)
-            if type(days) is not int or days not in (1, 7, 31):
-                return {"speech": "Bitte wähle einen, sieben oder 31 Tage."}
-            selected = await _voice_event_target(execute, title, intent["day"], series=True,
-                                                 scope=scope, days=days)
+            selected = await _voice_event_target(execute, title, expected_day, series=True,
+                                                 scope=scope, days=expected_days)
             if selected is None or not selected[0]["owned"]:
                 return {"speech": "Kein eindeutiger eigener Termin. Nichts geändert."}
             definition, _occurrence = selected
@@ -1169,8 +1179,9 @@ async def execute_confirmed_family_proposal(execute, payload):
     if result.get("status") in ("unknown", "not_observed"):
         return ("Änderung nicht sicher bestätigt. Bitte erst den Eintrag prüfen, nicht erneut ausführen. "
                 "Operations-ID: " + payload["operation_id"])
-    if payload["kind"] == "event" and payload["action"] in ("remove", "update"):
-        return "Familiengewebe hat die Änderung der gesamten Terminserie bestätigt."
+    # The canonical POST envelope does not distinguish a one-off definition
+    # from a recurring definition. The confirmed preview already states scope;
+    # the receipt proves the operation, not a series-specific assertion.
     return "Familiengewebe hat die Änderung bestätigt."
 
 
