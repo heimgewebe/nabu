@@ -211,8 +211,12 @@ danach kann NABU PR #31 mit der freien Sprache aktiviert werden.
 Suchen bleiben reine Leseoperationen. Der private Sprachzugang nutzt ohne
 explizite Sichtbarkeitswahl nur die gemeinsamen Einträge; eigene private oder
 alle sichtbaren Einträge brauchen einen ausdrücklich gewählten Vorschlag.
-Eine angegebene Termindatumssuche ohne Zeitraum fragt genau einen Tag ab,
-nicht still eine Woche. Abweichende Serverprojektionen werden abgewiesen.
+Ein ausdrücklich angegebener Tag für Termine oder Aufgaben ohne Zeitraum
+bedeutet genau diesen Tag, nicht still eine Woche oder alle offenen Aufgaben.
+Der Aufgabenfilter (`from`, `days`) gilt serverseitig vor der Trefferbegrenzung;
+ohne Datum bleibt die Aufgabenliste unverändert. Datierte Aufgabenänderungen
+suchen genau den angegebenen Fälligkeitstag; datierte Einkäufe erfordern eine
+Rückfrage. Abweichende Serverprojektionen werden abgewiesen.
 Die Antwort kennzeichnet die tatsächlich verwendete Sichtbarkeit. Schreibvorschläge werden anhand des vorhandenen Mitglieder-
 Zugangs, eines eindeutigen Ziels, Revision und Operations-ID vorbereitet;
 erst nach **einem getrennten, exakt gesprochenen „bestätigen“** im selben Konto,

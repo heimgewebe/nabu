@@ -98,6 +98,17 @@ class RequestTest(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIsNone(family.native_full_query(phrase))
 
+    def test_explicit_task_date_filter_is_native_and_bounded(self):
+        base = {"kind": "task", "action": "search", "scope": "shared", "status": "open"}
+        self.assertEqual(family.full_request(base | {"from": "2027-01-02", "days": 1}),
+                         ("GET", {"kind": "task", "scope": "shared", "status": "open",
+                                  "from": "2027-01-02", "days": "1"}))
+        for bad in ({"days": 1}, {"from": "2027-01-02"}, {"from": "2027-01-02", "days": 32},
+                    {"from": "2027-01-02", "days": True}, {"kind": "shopping", "from": "2027-01-02", "days": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                family.full_request(base | bad)
+        self.assertNotIn("from", family.full_request(base)[1])
+
     def test_strict_envelope(self):
         good = mutation(done=True)
         for data in (good | {"owner": "bob"}, good | {"url": "https://invalid.example"},
@@ -242,6 +253,34 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(family.FamilyUnavailable):
             await family.prepare_model_family_proposal(execute, candidate)
         execute.assert_awaited_once()
+
+    async def test_task_date_proposal_cannot_broaden_lookup_or_change(self):
+        day = "2027-01-02"
+        for action in ("search", "completion", "remove"):
+            candidate = {"intent": action, "kind": "task", "day": day,
+                         "visibility": "private", "title": "Synthetic milk", "reply": ""}
+            intent = {"mode": "action", "kind": "task", "action": action,
+                      "day": day, "days": 1, "read_scope": "private",
+                      "query": "Synthetic milk", "needs_confirmation": action != "search"}
+            preview = {"write_authorized": False, "proposal": intent}
+            execute = AsyncMock(side_effect=[preview, {"kind": "task", "items": [row(due=day)], "truncated": False}])
+            prepared = await family.prepare_model_family_proposal(execute, candidate)
+            query = execute.await_args_list[1].args[0]
+            self.assertEqual((query["from"], query["days"]), (day, 1))
+            self.assertEqual(query["scope"], "visible")
+            if action != "search":
+                self.assertEqual(prepared["payload"]["item_id"], ITEM)
+            for changed in ({"day": ""}, {"day": "2027-01-03"}, {"days": 7}, {"read_scope": "visible"}):
+                execute = AsyncMock(return_value=preview | {"proposal": intent | changed})
+                with self.assertRaises(family.FamilyUnavailable):
+                    await family.prepare_model_family_proposal(execute, candidate)
+                execute.assert_awaited_once()
+        # API readback must not accept a wrong-dated row even if a buggy server returns one.
+        data = {"kind": "task", "action": "search", "scope": "visible", "from": day, "days": 1}
+        good = {"kind": "task", "items": [row(due=day)], "truncated": False}
+        self.assertEqual(family._readback(good, data), good)
+        with self.assertRaises(ValueError):
+            family._readback(good | {"items": [row(due="2027-01-03")]}, data)
 
     async def test_event_window_projection_cannot_widen_or_shift(self):
         day = "2027-01-03"

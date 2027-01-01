@@ -336,7 +336,15 @@ def full_request(data):
                 raise ValueError("invalid days")
             params["days"] = str(days)
         else:
-            _exact_keys(data, base, {"scope", "q", "status", "responsibility"})
+            optional = {"scope", "q", "status", "responsibility"}
+            if kind == "task":
+                optional |= {"from", "days"}
+            _exact_keys(data, base, optional)
+            if "from" in data or "days" in data:
+                days = data.get("days")
+                if "from" not in data or type(days) is not int or not 1 <= days <= 31:
+                    raise ValueError("invalid task date window")
+                params["days"] = str(days)
             state = data.get("status", "all")
             if state not in ("all", "open", "done"):
                 raise ValueError("invalid status")
@@ -552,6 +560,11 @@ def _readback(result, data):
         if result.get("kind") != kind:
             raise ValueError("wrong kind")
         _read_group(result, scope)
+        if kind == "task" and "from" in data:
+            start = _date(data["from"])
+            for row in result["items"]:
+                if not 0 <= (_date(row["due"]) - start).days < data["days"]:
+                    raise ValueError("task outside requested date window")
     return result
 
 
@@ -1020,6 +1033,8 @@ def _model_write_summary(payload, target=None):
             details.append("Datum: " + _date(target["start"]).isoformat())
             if target.get("start_at"):
                 details.append("Beginn: " + _time(target["start_at"]))
+        elif kind == "task" and target.get("due"):
+            details.append("Fällig: " + _date(target["due"]).isoformat())
         verb = "löschen" if action == "remove" else "als erledigt markieren"
     if visibility not in ("private", "shared"):
         raise FamilyUnavailable()
@@ -1034,7 +1049,7 @@ def normalize_voice_proposal(candidate):
 
     The local model can explicitly request either private or all visible
     entries. Omitted scope may never silently expose own private information.
-    A specified event date without a range means one day, not the next week.
+    A specified event or task date without a range means one day, not the next week.
     This is structured contract normalization, not natural-language parsing.
     """
     if not isinstance(candidate, dict):
@@ -1051,7 +1066,7 @@ def normalize_voice_proposal(candidate):
             raise FamilyUnavailable()
     elif result.get("visibility") == "visible":
         raise FamilyUnavailable()
-    if (intent in ("search", "remove") and result.get("kind") == "event"
+    if (intent in ("search", "remove", "completion") and result.get("kind") in ("event", "task")
             and result.get("day") and "days" not in result):
         result["days"] = 1
     return result
@@ -1099,6 +1114,21 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
                               "unspecified": "visible"}.get(candidate.get("visibility", "unspecified"))
             if expected_scope != scope:
                 raise FamilyUnavailable()
+    if kind in ("task", "shopping") and action in ("search", "completion", "remove"):
+        if candidate.get("intent") != action or candidate.get("kind") != kind:
+            raise FamilyUnavailable()
+        expected_scope = {"shared": "shared", "private": "private",
+                          "unspecified": "visible"}.get(candidate.get("visibility", "unspecified"))
+        expected_day = (candidate.get("day") or "").strip()
+        expected_days = candidate.get("days", 7)
+        if (scope != expected_scope or intent.get("day", "") != expected_day
+                or kind == "shopping" and expected_day):
+            raise FamilyUnavailable()
+        if expected_day and (kind != "task" or type(expected_days) is not int
+                             or not 1 <= expected_days <= 31 or type(intent.get("days")) is not int
+                             or intent["days"] != expected_days
+                             or action != "search" and expected_days != 1):
+            raise FamilyUnavailable()
     if action in ("search", "day_plan"):
         expected_scope = {"shared": "shared", "private": "private", "unspecified": "visible"}.get(candidate.get("visibility"))
         if expected_scope != scope:
@@ -1110,6 +1140,8 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
                 query["days"] = expected_days
         else:
             query["status"] = "open"
+            if kind == "task" and expected_day:
+                query.update({"from": expected_day, "days": expected_days})
         if action == "search" and intent.get("query"):
             query["q"] = intent["query"]
         response = await execute(query)
@@ -1144,6 +1176,8 @@ async def prepare_model_family_proposal(execute, candidate, *, today=None):
             payload.update(item_id=definition["id"], revision=definition["revision"])
         else:
             query = {"kind": kind, "action": "search", "q": title, "scope": read_scope}
+            if kind == "task" and expected_day:
+                query.update({"from": expected_day, "days": 1})
             if action == "completion":
                 query["status"] = "open"
             response = await execute(query)
