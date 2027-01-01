@@ -664,6 +664,7 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
 
         # No chat-log delta or continued-conversation agent is emitted. The
         # normal processor sends the returned speech to TTS, if requested.
+        # Clients use INTENT_END to decide whether to open the next turn.
         host.process_event(PipelineEvent(PipelineEventType.INTENT_START, {
             "engine": (FAMILY_FULL_ENGINE if full_query is not None else
                        FAMILY_ENGINE if family_query is not None else
@@ -675,7 +676,8 @@ def install_private_recall(hass, policy, build_briefing, *, reuse_existing=False
         }))
         response = IntentResponse(language=host.pipeline.conversation_language)
         response.async_set_speech(speech)
-        result = ConversationResult(response=response, conversation_id=conversation_id)
+        result = ConversationResult(response=response, conversation_id=conversation_id,
+                                    continue_conversation=continue_conversation)
         host.process_event(PipelineEvent(PipelineEventType.INTENT_END, {
             "processed_locally": True, "intent_output": result.as_dict(),
         }))

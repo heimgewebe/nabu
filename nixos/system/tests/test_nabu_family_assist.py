@@ -628,8 +628,12 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self, language): self.speech = None
             def async_set_speech(self, speech): self.speech = speech
         class Result:
-            def __init__(self, response, conversation_id): self.response = response
-            def as_dict(self): return {"speech": self.response.speech}
+            def __init__(self, response, conversation_id, continue_conversation=False):
+                self.response = response
+                self.continue_conversation = continue_conversation
+            def as_dict(self):
+                return {"speech": self.response.speech,
+                        "continue_conversation": self.continue_conversation}
         modules = {
             "homeassistant.const": types.SimpleNamespace(__version__=memory.SUPPORTED_HA_VERSION),
             "homeassistant.components.assist_pipeline.default_pipeline": types.SimpleNamespace(_DefaultPipelineProcessor=Processor),
@@ -670,6 +674,7 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         speech, cont = await invoke()
         self.assertTrue(cont)
         self.assertIn("Vorschlag:", speech)
+        self.assertTrue(events[-1][1]["intent_output"]["continue_conversation"])
         operation.assert_not_awaited()
         # A foreign or shared session cannot confirm the exact preview.
         self.assertNotIn("bestätigt", (await invoke(owner="bob", phrase="bestätigen"))[0])
@@ -679,6 +684,7 @@ class AuthTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Familiengewebe hat die Änderung bestätigt.", (await invoke(phrase="bestätigen"))[0])
         operation.assert_awaited_once()
         self.assertEqual(events[-2][1]["engine"], family.FAMILY_FULL_ENGINE)
+        self.assertFalse(events[-1][1]["intent_output"]["continue_conversation"])
         self.assertEqual(operation.await_args.args[1]["fields"], {"title": "Milch"})
         self.assertEqual(("ordinary", False), await invoke(phrase="bestätigen"))
         self.assertEqual(operation.await_count, 1)

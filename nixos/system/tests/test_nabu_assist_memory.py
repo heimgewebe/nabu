@@ -451,10 +451,12 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
                 self.speech = speech
 
         class Result:
-            def __init__(self, response, conversation_id):
+            def __init__(self, response, conversation_id, continue_conversation=False):
                 self.response, self.conversation_id = response, conversation_id
+                self.continue_conversation = continue_conversation
             def as_dict(self):
-                return {"conversation_id": self.conversation_id, "response": {
+                return {"conversation_id": self.conversation_id,
+                        "continue_conversation": self.continue_conversation, "response": {
                     "speech": {"plain": {"speech": self.response.speech}}}}
 
         modules = {
@@ -502,6 +504,7 @@ class PrivateRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await invoke(end="tts"), ("PRIVATE-ALICE", False))
         self.assertEqual(build.await_count, 2)
         self.assertEqual(events[-1][1]["intent_output"]["response"]["speech"]["plain"]["speech"], "PRIVATE-ALICE")
+        self.assertFalse(events[-1][1]["intent_output"]["continue_conversation"])
         self.assertEqual(await invoke(text="normale Frage"), ("ordinary response", False))
         self.assertEqual(delegated, ["normale Frage"])
         for text in ("Was weißt du über Lernen?", "Merke dir, dass Bilder helfen."):
