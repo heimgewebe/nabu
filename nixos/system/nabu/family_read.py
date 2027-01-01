@@ -873,7 +873,8 @@ def _format_voice_read(result, kind, action, *, private_only=False):
         suffix = " (Ausschnitt)" if group.get("truncated") or len(rows) > 8 else ""
         label = {"events": "Termine", "tasks": "Aufgaben", "task": "Aufgaben",
                  "shopping": "Einkauf", "reply_deadlines": "Offene Rückmeldungen"}[label]
-        segments.append(label + ": " + ("; ".join(names) if names else "keine Einträge") + suffix)
+        empty = "im Ausschnitt keine passenden Einträge; weitere möglich" if group.get("truncated") else "keine Einträge"
+        segments.append(label + ": " + ("; ".join(names) if names else empty) + (suffix if names else ""))
     return ". ".join(segments)[:1600]
 
 

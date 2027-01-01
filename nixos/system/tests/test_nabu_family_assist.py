@@ -248,6 +248,13 @@ class OperationTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(family.FamilyUnavailable):
                     await confirmed_voice(self.execute, command)
 
+    def test_private_empty_truncated_projection_is_not_reported_as_empty(self):
+        data = {"items": [row(visibility="shared")], "truncated": True}
+        result = family._format_voice_read(data, "task", "search", private_only=True)
+        self.assertIn("Ausschnitt", result)
+        self.assertNotIn("keine Einträge (Ausschnitt)", result)
+        self.assertIn("weitere", result)
+
     async def test_visible_and_shared_readback(self):
         request = {"kind": "task", "action": "search"}
         valid = {"schema_version": 1, "kind": "task", "items": [row()], "truncated": False}
